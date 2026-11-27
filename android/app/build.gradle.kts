@@ -19,11 +19,30 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // CI 用它固定的密钥库签名，保证每次发布的 APK 证书一致（能覆盖安装）。
+    // 本地不设这些环境变量时照旧走 AGP 的默认 debug 签名。
+    val ciKeystore = System.getenv("CARWITHIN_KEYSTORE")?.takeIf { it.isNotBlank() }
+
+    signingConfigs {
+        if (ciKeystore != null) {
+            create("carwithin") {
+                storeFile = file(ciKeystore)
+                storePassword = System.getenv("CARWITHIN_STORE_PASSWORD")
+                keyAlias = System.getenv("CARWITHIN_KEY_ALIAS")
+                keyPassword = System.getenv("CARWITHIN_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (ciKeystore != null) signingConfig = signingConfigs.getByName("carwithin")
+        }
         release {
             optimization {
                 enable = false
             }
+            if (ciKeystore != null) signingConfig = signingConfigs.getByName("carwithin")
         }
     }
     compileOptions {
