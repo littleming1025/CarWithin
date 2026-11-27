@@ -6,7 +6,9 @@ CarWithin receives the system CarLife interface on the same Android phone and pr
 
 ## Download and install
 
-Choose a version with an Android APK from [GitHub Releases](https://github.com/xmz28/CarWithin/releases), then open the APK and follow the Android installation prompts. The minimum installation target is Android 8.0 (API 26). Same-phone CarLife also requires a compatible system car connectivity component. The first version was tested with OPPO Car+. Compatibility with other phones, OS versions, and Car+ versions requires device testing.
+Get the [latest build](https://github.com/littleming1025/CarWithin/releases/download/android-latest/CarWithin-xiaomi.apk) (rebuilt by GitHub Actions on every push, fixed file name); older builds are in the [Releases list](https://github.com/littleming1025/CarWithin/releases). The upstream release stays at [xmz28/CarWithin/releases](https://github.com/xmz28/CarWithin/releases).
+
+Open the APK on the phone and follow the Android installation prompts. The minimum installation target is Android 8.0 (API 26). Same-phone CarLife also requires a compatible system car connectivity component. The first version was tested with OPPO Car+. Compatibility with other phones, OS versions, and Car+ versions requires device testing.
 
 ## Quick start
 
