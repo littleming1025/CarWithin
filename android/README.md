@@ -6,7 +6,9 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/xmz28/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
+本适配版直接从 [最新构建](https://github.com/littleming1025/CarWithin/releases/download/android-latest/CarWithin-xiaomi.apk) 下载（每次推送由 GitHub Actions 自动构建，文件名固定）；想装旧版本去 [Releases 列表](https://github.com/littleming1025/CarWithin/releases)。上游原版仍在 [xmz28/CarWithin/releases](https://github.com/xmz28/CarWithin/releases)。
+
+在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
 
 本适配 fork 的构建产物版本是 `1.0.0-xiaomi20`（versionCode 20），安装包统一叫 `CarWithin-xiaomi.apk`，`./gradlew assembleDebug` 即可复现。
 
