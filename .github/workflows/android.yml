@@ -47,7 +47,7 @@ jobs:
           sdkmanager=$(ls "$sdk_root"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
           echo "sdkmanager=$sdkmanager"
           yes | "$sdkmanager" --licenses > /dev/null || true
-          "$sdkmanager" --install "platform-tools" "platforms;android-37" "build-tools;36.0.0"
+          "$sdkmanager" --install "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "build-tools;36.0.0"
           printf 'sdk.dir=%s\n' "$sdk_root" > android/local.properties
 
       - name: 单元测试
