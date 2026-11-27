@@ -10,7 +10,17 @@ import java.util.*;
 import java.util.concurrent.locks.LockSupport;
 
 public final class MirrorSession {
-    public interface Listener {void log(String message);void stats(String message);void finished();}
+    public interface Listener {
+        void log(String message);
+        void stats(String message);
+        void finished();
+        /** Raw reverse-control frame from an instrument. Default no-op for legacy listeners. */
+        default void input(String channel,int command,byte[] payload) {}
+        /** Every inbound instrument frame, verbatim, including empty payloads and handshake frames. Used by key capture. */
+        default void rawFrame(String channel,int command,byte[] payload) {}
+        /** Count-only hook for high-frequency frames that must not fill the capture sample list. */
+        default void counted(String channel,int command,byte[] payload) {}
+    }
     public interface FrameSource {
         boolean draw(Canvas canvas, Paint paint, int frame);
         default long freshFrames() { return -1; }
@@ -20,6 +30,13 @@ public final class MirrorSession {
         default boolean hasFreshFrame() { return true; }
         default void submitted() {}
         default long maxReadyGapNs() { return 0; }
+        /** Frames per second the phone actually granted, or -1 when unknown. */
+        default int sourceFps() { return -1; }
+        /** True when the source can render straight into the encoder Surface (hardware decode). */
+        default boolean videoPush() { return false; }
+        /** MirrorSession hands over its decoder target Surface, or null when the source must
+         *  fall back to drawing into a Bitmap. */
+        default void attachVideoSurface(android.view.Surface surface) {}
         default void close() {}
     }
     private final android.content.Context context;
@@ -43,7 +60,8 @@ public final class MirrorSession {
         stopped=true;
         TailingConnection connection=tailing;
         if(connection!=null) {
-            if(profile.transport()==StreamProfile.Transport.ZEEHO_TCP)connection.cancelVideoRead();
+            if(profile.transport()==StreamProfile.Transport.ZEEHO_TCP
+                || profile.transport()==StreamProfile.Transport.ZEEHO_AE4I)connection.cancelVideoRead();
             else connection.close();
         }
 
@@ -61,7 +79,7 @@ public final class MirrorSession {
         if (stopped) return;
         if(profile.transport()==StreamProfile.Transport.TAILING_TCP && route!=null){runTailing();return;}
         if(profile.codec()==StreamProfile.Codec.JPEG){runJpeg();return;}
-        boolean zeeho=profile.transport()==StreamProfile.Transport.ZEEHO_TCP && route!=null;
+        boolean zeeho=profile.zeeho() && route!=null;
         TailingConnection pxc=zeeho?new TailingConnection(context,route,profile,listener):null;
         tailing=pxc;
         MediaCodec codec=null;GpuEncoderSurface gpu=null;Bitmap bitmap=null;FileOutputStream saved=null;
@@ -80,13 +98,25 @@ public final class MirrorSession {
             MediaFormat format=MediaFormat.createVideoFormat("video/avc",width,height);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_BIT_RATE,profile.bitrate());format.setInteger(MediaFormat.KEY_FRAME_RATE,profile.fps());
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
+            // AE4i: fewer IDR frames. At 18 Mbps a 1024×484 IDR is ~130 KB and creates a
+            // periodic bandwidth spike the instrument's frame pull cannot absorb smoothly.
+            boolean zeehoAe4i=profile.transport()==StreamProfile.Transport.ZEEHO_AE4I;
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,zeehoAe4i?4:1);
             format.setInteger(MediaFormat.KEY_PRIORITY,0);
             format.setInteger(MediaFormat.KEY_LATENCY,1); // Encoder hint; actual support is device dependent.
             if(Build.VERSION.SDK_INT>=29)format.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
-            format.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            int avcProfile=profile.avcProfile();
+            format.setInteger(MediaFormat.KEY_PROFILE,avcProfile==com.example.carwithin.vendor.media.AvcProfile.MAIN
+                    ?MediaCodecInfo.CodecProfileLevel.AVCProfileMain:MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
             int level=profile.avcLevel();
-            format.setInteger(MediaFormat.KEY_LEVEL,level==30?MediaCodecInfo.CodecProfileLevel.AVCLevel3:level==31?MediaCodecInfo.CodecProfileLevel.AVCLevel31:MediaCodecInfo.CodecProfileLevel.AVCLevel4);
+            int avcLevel=switch(level){
+                case 30 -> MediaCodecInfo.CodecProfileLevel.AVCLevel3;
+                case 31 -> MediaCodecInfo.CodecProfileLevel.AVCLevel31;
+                case 42 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42;
+                case 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5;
+                default -> MediaCodecInfo.CodecProfileLevel.AVCLevel4;
+            };
+            format.setInteger(MediaFormat.KEY_LEVEL,avcLevel);
             String name=new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
             try {
                 if(name==null)throw new IllegalStateException("没有Surface H.264编码器");
@@ -103,9 +133,29 @@ public final class MirrorSession {
                 codec=MediaCodec.createByCodecName(name);codec.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);codec.start();
             }
             if(Build.VERSION.SDK_INT>=29)listener.log("编码器能力：硬件加速="+codec.getCodecInfo().isHardwareAccelerated()+"，纯软件="+codec.getCodecInfo().isSoftwareOnly());
-            listener.log("编码器 "+name+"，"+width+"×"+height+" Baseline / "+profile.fps()+"fps / "+profile.bitrate()/1000+"kbps；约每0.5秒请求关键帧");
+            listener.log("编码器 "+name+"，"+width+"×"+height+" "
+                    +com.example.carwithin.vendor.media.AvcProfile.label(avcProfile)+" / L"+level
+                    +" / "+profile.fps()+"fps / "+profile.bitrate()/1000+"kbps"
+                    +(profile.prioritizeQuality()?" / 优先画质":"")+"；"+(zeehoAe4i?"约每4秒":"约每0.5秒")+"请求关键帧");
             bitmap=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888);
             Canvas canvas=new Canvas(bitmap);Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+            // Direct path first: a hardware decoder renders into the encoder Surface, so no frame
+            // is ever converted or copied on the CPU. Roughly 20 ms/frame disappears at 1024×484,
+            // which is what used to cap this session at 15–25 FPS.
+            boolean pushVideo=false;
+            if(gpu!=null && zeehoAe4i && source.videoPush()) {
+                try {
+                    gpu.prepareVideo(width,height);
+                    source.attachVideoSurface(gpu.videoSurface());
+                    pushVideo=true;
+                    listener.log("直出通道已启用：硬件解码 → 编码器 Surface（逐帧零 CPU 拷贝）");
+                } catch(Exception e) {
+                    pushVideo=false;
+                    try{gpu.closeVideo();}catch(Exception ignored){}
+                    source.attachVideoSurface(null);
+                    listener.log("直出通道初始化失败，回退位图模式："+e.getMessage());
+                }
+            }
             int[] rgb=gpu==null?new int[width*height]:null;
             byte[] yRow=gpu==null?new byte[width]:null;
             NinebotProtocol protocol=new NinebotProtocol();MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
@@ -139,7 +189,9 @@ public final class MirrorSession {
             final Kcp kcpRef=kcp;
             byte[] csd=new byte[0];ByteArrayOutputStream partial=new ByteArrayOutputStream();
             long partialPts=-1;boolean partialKey=false;int submitted=0;
-            long began=SystemClock.elapsedRealtime(),nextFrame=began,nextBeat=began+1000,nextSync=began+500,nextStats=began+1000,firstPts=-1,lastSubmittedAt=-1;
+            long keySyncMs=zeehoAe4i?4000:500;
+            long began=SystemClock.elapsedRealtime(),nextFrame=began,nextBeat=began+1000,nextSync=began+keySyncMs,nextStats=began+1000,
+                nextFpsLog=began+5_000,nextDetailLog=began+30_000,firstPts=-1,lastSubmittedAt=-1;
             Map<Integer,Long> probes=new LinkedHashMap<>();
             long lastStatsAt=began,lastSourceFrames=0,lastEncodedFrames=0,sourceFrames=0;
             record Pending(long captured,long ready,long drawStarted,long queued,boolean fresh) {}
@@ -149,27 +201,53 @@ public final class MirrorSession {
             long inputMaxNs=0,lastOutputNs=0,outputGapMaxNs=0;int keyCount=0,maxFrameBytes=0;
             while(!stopped && (!self || SystemClock.elapsedRealtime()-began<3000)) {
                 long now=SystemClock.elapsedRealtime();
-                if((kcpRef==null || kcpRef.waitSnd()<256) && inFlight.size()<2 && FramePacing.shouldSubmit(now,nextFrame,lastSubmittedAt,source.hasFreshFrame(),profile.fps())) {
-                    if(now>=nextSync) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);nextSync=now+500;}
+                boolean fresh=pushVideo?gpu.hasVideoFrame():source.hasFreshFrame();
+                // Never encode faster than the phone actually delivers: asking for 60 while CarLife
+                // granted 30 would only duplicate every second frame onto the instrument link.
+                int hint=zeehoAe4i?source.sourceFps():-1;
+                int rateFps=hint>0?Math.min(profile.fps(),Math.max(5,hint)):profile.fps();
+                int inFlightLimit=zeehoAe4i?3:2;
+                if((kcpRef==null || kcpRef.waitSnd()<256) && inFlight.size()<inFlightLimit
+                        && FramePacing.shouldSubmit(now,nextFrame,lastSubmittedAt,fresh,rateFps,zeehoAe4i)) {
+                    if(now>=nextSync) {Bundle b=new Bundle();b.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);codec.setParameters(b);nextSync=now+keySyncMs;}
                     long drawStartedNs=SystemClock.elapsedRealtimeNanos();
-                    int input=source.draw(canvas,paint,submitted)?(gpu!=null?0:codec.dequeueInputBuffer(0)):-1;
-                    if(input>=0) {
-                        long pts=(now-began)*1000;
-                        if(gpu!=null)gpu.submit(bitmap,pts,source.freshFrame());
-                        else {
-                            bitmap.getPixels(rgb,0,width,0,0,width,height);
-                            Image image=codec.getInputImage(input);
-                            if(image==null)throw new IllegalStateException("编码器未提供 YUV 输入图像，需适配此手机输入格式");
-                            try{writeYuv(image,rgb,width,height,yRow);}finally{image.close();}
-                            codec.queueInputBuffer(input,0,width*height*3/2,pts,0);
+                    long pts=(now-began)*1000;
+                    boolean queuedFrame=false;
+                    if(pushVideo) {
+                        try {
+                            queuedFrame=gpu.submitVideo(pts,fresh);
+                            if(queuedFrame) {
+                                long queuedNs=SystemClock.elapsedRealtimeNanos();
+                                conversionNs+=queuedNs-drawStartedNs;conversionCount++;
+                                inFlight.put(pts,new Pending(drawStartedNs,drawStartedNs,drawStartedNs,queuedNs,fresh));
+                                submitted++;source.submitted();lastSubmittedAt=now;
+                                nextFrame=FramePacing.nextDeadline(now,nextFrame,rateFps);
+                            }
+                        } catch(Exception e) {
+                            listener.log("直出通道异常，回退位图模式："+e.getMessage());
+                            pushVideo=false;
+                            try{gpu.closeVideo();}catch(Exception ignored){}
+                            source.attachVideoSurface(null);
                         }
-                        long queuedNs=SystemClock.elapsedRealtimeNanos();
-                        conversionNs+=queuedNs-drawStartedNs;conversionCount++;
-                        inputMaxNs=Math.max(inputMaxNs,queuedNs-drawStartedNs);
-                        long captured=source.captureStartedNs(),ready=source.readyNs();
-                        inFlight.put(pts,new Pending(captured>0?captured:drawStartedNs,ready>0?ready:drawStartedNs,drawStartedNs,queuedNs,source.freshFrame()));submitted++;
-                        source.submitted();lastSubmittedAt=now;
-                        nextFrame=FramePacing.nextDeadline(now,nextFrame,profile.fps());
+                    } else {
+                        int input=source.draw(canvas,paint,submitted)?(gpu!=null?0:codec.dequeueInputBuffer(0)):-1;
+                        if(input>=0) {
+                            if(gpu!=null)gpu.submit(bitmap,pts,source.freshFrame());
+                            else {
+                                bitmap.getPixels(rgb,0,width,0,0,width,height);
+                                Image image=codec.getInputImage(input);
+                                if(image==null)throw new IllegalStateException("编码器未提供 YUV 输入图像，需适配此手机输入格式");
+                                try{writeYuv(image,rgb,width,height,yRow);}finally{image.close();}
+                                codec.queueInputBuffer(input,0,width*height*3/2,pts,0);
+                            }
+                            long queuedNs=SystemClock.elapsedRealtimeNanos();
+                            conversionNs+=queuedNs-drawStartedNs;conversionCount++;
+                            inputMaxNs=Math.max(inputMaxNs,queuedNs-drawStartedNs);
+                            long captured=source.captureStartedNs(),ready=source.readyNs();
+                            inFlight.put(pts,new Pending(captured>0?captured:drawStartedNs,ready>0?ready:drawStartedNs,drawStartedNs,queuedNs,source.freshFrame()));submitted++;
+                            source.submitted();lastSubmittedAt=now;
+                            nextFrame=FramePacing.nextDeadline(now,nextFrame,rateFps);
+                        }
                     }
                 }
                 int output;
@@ -220,7 +298,11 @@ public final class MirrorSession {
                     }
                 }
                 now=SystemClock.elapsedRealtime();
-                long fresh=source.freshFrames();sourceFrames=Math.max(sourceFrames,fresh<0?submitted:fresh);
+                // Safety valve: if the encoder swallowed a frame without reporting it, the in-flight
+                // table would stay full and the loop would stop submitting altogether.
+                if(zeehoAe4i && inFlight.size()>=3 && lastOutputNs>0 && now-lastOutputNs>3000)inFlight.clear();
+                long sourceFresh=pushVideo?gpu.videoArrivals():source.freshFrames();
+                sourceFrames=Math.max(sourceFrames,sourceFresh<0?submitted:sourceFresh);
                 if(kcpRef!=null && video!=null) {
                     for(int n=0;n<16;n++) {
                         DatagramPacket ack=new DatagramPacket(new byte[2048],2048);
@@ -249,15 +331,18 @@ public final class MirrorSession {
                     String rates=String.format(Locale.US,"来源 %.1f FPS · 编码 %.1f FPS",(sourceFrames-lastSourceFrames)*1000.0/elapsed,(frames-lastEncodedFrames)*1000.0/elapsed);
                     listener.stats((self?"本机自检":"发送中")+" · "+rates+"\n累计编码 "+frames+" 帧 · "+(zeeho?"TCP":"RTP")+" "+packets[0]+" 包 / "+bytes[0]/1024+" KiB\n"+
                         (self?"未发送网络数据":zeeho?"仪表已请求 "+packets[0]+" 帧": "仪表 RTCP 回应 "+replies+" 次"+(lastReply==0?"；尚无回应":"；距上次 "+(now-lastReply)/1000+" 秒")));
-                    listener.log("FPS："+rates+"，目标 "+profile.fps()+" FPS");
-                    if(kcpRef!=null)listener.log("KCP待确认/排队："+kcpRef.waitSnd()+"段");
-                    listener.log(String.format(Locale.US,"手机耗时：画面合成+输入准备 %.1f ms/帧，编码提交至输出 %.1f ms/帧，待编码 %d 帧（非端到端延迟）",
-                        conversionNs/1e6/Math.max(1,conversionCount),codecNs/1e6/Math.max(1,codecCount),inFlight.size()));
-                    if(freshCount>0)listener.log(String.format(Locale.US,"新来源帧：采集转换 %.1f ms，等候编码 %.1f ms，处理开始至发送返回 %.1f / 最大 %.1f ms（%d帧；不含仪表显示/空口排队）",
-                        sourceNs/1e6/freshCount,busNs/1e6/freshCount,phoneNs/1e6/freshCount,phoneMaxNs/1e6,freshCount));
-                    listener.log(String.format(Locale.US,"封包/发送：平均 %.1f / 最大 %.1f ms/帧",sendNs/1e6/Math.max(1,sendCount),sendMaxNs/1e6));
-                    listener.log(String.format(Locale.US,"节奏：来源最大间隔 %.1f ms，输出最大间隔 %.1f ms，输入最长 %.1f ms，最大压缩帧 %.1f KiB，关键帧 %d（静止补帧间隔会变长）",
-                        source.maxReadyGapNs()/1e6,outputGapMaxNs/1e6,inputMaxNs/1e6,maxFrameBytes/1024.0,keyCount));
+                    if(now>=nextFpsLog){
+                        listener.log("帧率："+rates+"（目标 "+profile.fps()+"），"
+                            +(pushVideo?"直出":"位图")+"通道，每帧取出 "
+                            +String.format(Locale.US,"%.1f",conversionNs/1e6/Math.max(1,conversionCount))
+                            +" ms，编码 "+String.format(Locale.US,"%.1f",codecNs/1e6/Math.max(1,codecCount))+" ms，待编码 "+inFlight.size()+" 帧");
+                        nextFpsLog=now+10_000;
+                    }
+                    if(now>=nextDetailLog){
+                        if(freshCount>0)listener.log(String.format(Locale.US,"耗时：采集转换 %.1f ms，等候编码 %.1f ms，发送 %.1f/最大 %.1f ms/帧，最大帧 %.1f KiB，关键帧 %d",
+                            sourceNs/1e6/freshCount,busNs/1e6/freshCount,sendNs/1e6/Math.max(1,sendCount),sendMaxNs/1e6,maxFrameBytes/1024.0,keyCount));
+                        nextDetailLog=now+30_000;
+                    }
                     inputMaxNs=0;outputGapMaxNs=0;keyCount=0;maxFrameBytes=0;
                     sourceNs=0;busNs=0;phoneNs=0;phoneMaxNs=0;freshCount=0;sendNs=0;sendMaxNs=0;sendCount=0;
                     conversionNs=0;conversionCount=0;codecNs=0;codecCount=0;
@@ -268,12 +353,21 @@ public final class MirrorSession {
             }
             listener.log((self?"SELF_TEST_OK":"发送结束")+"：来源更新 "+sourceFrames+" 帧，编码 "+frames+" 帧，封包 "+packets[0]+" 个"+(zeeho?"（TCP）":"，RTCP 回应 "+replies+" 次")+
                 (capture==null?"":"，本机视频="+capture.getName()));
-        } catch(Exception e) {if(!stopped)listener.log("会话失败："+e.getClass().getSimpleName()+" / "+e.getMessage());}
+        } catch(Exception e) {
+            if(!stopped){
+                StringBuilder trace=new StringBuilder();
+                StackTraceElement[] elements=e.getStackTrace();
+                for(int i=0;i<Math.min(8,elements.length);i++)trace.append("\n  ").append(elements[i]);
+                listener.log("会话失败："+e.getClass().getSimpleName()+" / "+e.getMessage()+trace);
+                if(pxc!=null)listener.log(pxc.diagnostics());
+            }
+        }
         finally {
             if(pxc!=null){pxc.finishMedia();pxc.close();tailing=null;}
             if(control!=null) {try {byte[] b=NinebotProtocol.bye();control.send(new DatagramPacket(b,b.length));}catch(Exception ignored){} control.close();control=null;}
             if(video!=null){video.close();video=null;}
             if(codec!=null){try{codec.stop();}catch(Exception ignored){}codec.release();}
+            try{source.attachVideoSurface(null);}catch(Exception ignored){}
             if(gpu!=null)gpu.close();
             if(bitmap!=null)bitmap.recycle();if(saved!=null)try{saved.close();}catch(IOException ignored){}
             source.close();

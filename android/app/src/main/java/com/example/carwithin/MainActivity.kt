@@ -2,10 +2,15 @@ package com.example.carwithin
 
 import android.Manifest
 import android.app.Activity
+import android.app.StatusBarManager
+import android.graphics.drawable.Icon
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.widget.Toast
 import android.content.pm.PackageManager
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -13,7 +18,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.MotionEvent
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -102,9 +110,13 @@ class MainActivity : ComponentActivity() {
     private var projection by mutableStateOf<ProjectionService?>(null)
     private var bound = false
     private var resumed by mutableStateOf(false)
+    /** Set when the Quick Settings tile asked for a start; consumed once the service is bound. */
+    private var pendingAutoStart = false
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            projection = (binder as ProjectionService.LocalBinder).service
+            val service = (binder as ProjectionService.LocalBinder).service
+            projection = service
+            if (pendingAutoStart) startProjectionChain(service)
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
@@ -119,8 +131,50 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        pendingAutoStart = intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true
         bound = bindService(Intent(this, ProjectionService::class.java), connection, Context.BIND_AUTO_CREATE)
         setContent { CarWithinTheme { Interface() } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_AUTO_START, false)) {
+            pendingAutoStart = true
+            projection?.let { startProjectionChain(it) }
+        }
+    }
+
+    /**
+     * Tile start. Identical to the in-app button: start the CarLife session first, then bring the
+     * CarWith host activity forward so its listeners come up. Background services cannot launch
+     * activities, so this has to happen in the foreground activity.
+     */
+    private fun startProjectionChain(service: ProjectionService) {
+        pendingAutoStart = false
+        if (service.state.value.carLifeRunning) {
+            service.record("快捷磁贴：投屏已在运行（${service.appVersion()}）")
+            return
+        }
+        startCarLifeAndHost(service, "快捷磁贴：从通知栏开始投屏")
+    }
+
+    /**
+     * Start CarLife, then bring the CarWith host activity forward. Some CarWith builds only open
+     * their listeners once that activity has actually resumed, so if no keyframe arrives within
+     * eight seconds the entry is opened once more instead of leaving the user at 等待手机端监听.
+     */
+    private fun startCarLifeAndHost(service: ProjectionService, reason: String) {
+        service.record(reason)
+        service.startCarLife(withInstrument = true, canReconnect = hasWifiPermission())
+        openCarPlus(this, service)
+        lifecycleScope.launch {
+            delay(8_000)
+            if (service.state.value.carLifeRunning && !service.carLifeReady()) {
+                service.record("8 秒仍未出画面，重新打开车联入口")
+                openCarPlus(this@MainActivity, service)
+            }
+        }
     }
 
     override fun onResume() {
@@ -133,7 +187,38 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
-    private enum class Page { HOME, SETTINGS, OUTPUT, ABOUT, HISTORY, DIAGNOSTICS, FULLSCREEN }
+    /** The handlebar joystick may arrive as a KeyEvent, not a PXC frame. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (projection?.onSystemKey(event) == true) return true
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** A joystick/hat reports direction as a MotionEvent, so record that path too. */
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        projection?.onSystemMotion(event)
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    /** Ask the system to place the projection tile in the Quick Settings panel (Android 13+). */
+    private fun requestProjectionTile() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val manager = getSystemService(StatusBarManager::class.java)
+            manager.requestAddTileService(
+                ComponentName(this, ProjectionTileService::class.java),
+                "CarWithin 投屏",
+                Icon.createWithResource(this, R.drawable.ic_output_screen),
+                mainExecutor,
+            ) { result ->
+                val text = if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED)
+                    "已添加投屏磁贴" else "请到快捷设置编辑页手动添加 CarWithin"
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(this, "请到快捷设置编辑页手动添加 CarWithin", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private enum class Page { HOME, SETTINGS, OUTPUT, ABOUT, HISTORY, DIAGNOSTICS, CAPTURE, FULLSCREEN }
 
     @Composable
     private fun Interface() {
@@ -147,7 +232,7 @@ class MainActivity : ComponentActivity() {
             Page.HOME -> 0
             Page.OUTPUT -> if (outputParent == Page.SETTINGS) 2 else 1
             Page.SETTINGS, Page.FULLSCREEN -> 1
-            Page.ABOUT, Page.DIAGNOSTICS -> 2
+            Page.ABOUT, Page.DIAGNOSTICS, Page.CAPTURE -> 2
             Page.HISTORY -> 3
         }
         var automatic by remember {
@@ -197,7 +282,7 @@ class MainActivity : ComponentActivity() {
         }
         fun back() {
             page = when (page) {
-                Page.ABOUT, Page.DIAGNOSTICS -> Page.SETTINGS
+                Page.ABOUT, Page.DIAGNOSTICS, Page.CAPTURE -> Page.SETTINGS
                 Page.HISTORY -> Page.ABOUT
                 Page.OUTPUT -> outputParent
                 else -> Page.HOME
@@ -228,6 +313,7 @@ class MainActivity : ComponentActivity() {
                             Page.ABOUT -> "关于"
                             Page.HISTORY -> "版本记录"
                             Page.DIAGNOSTICS -> "诊断与实验"
+                            Page.CAPTURE -> "极核按键采集"
                             Page.FULLSCREEN -> "CarLife"
                         }
                         Text(
@@ -275,6 +361,27 @@ class MainActivity : ComponentActivity() {
                             }
                             Page.OUTPUT -> if (service != null) Output(service, state)
                             Page.SETTINGS -> {
+                                Group("本机互联") {
+                                    var linkExpanded by remember { mutableStateOf(false) }
+                                    Box {
+                                        Setting(Icons.Outlined.Share, Blue, "互联类型", state.linkKind.short,
+                                            enabled = idle) { linkExpanded = true }
+                                        DropdownMenu(linkExpanded, { linkExpanded = false }) {
+                                            LinkKind.entries.forEach { kind ->
+                                                DropdownMenuItem(text = { Text(kind.title) }, onClick = {
+                                                    service?.selectLinkKind(kind)
+                                                    linkExpanded = false
+                                                })
+                                            }
+                                        }
+                                    }
+                                    Text("只决定手机这一侧用哪套 CarLife 握手、打开哪个车联入口：OPPO Car+ 是原版流程，小米 CarWith 是 4.1 握手（统计包 / 准入 / 功能表 / RSA+AES）。它与下面“仪表输出”是两个独立开关——选 OPPO 也能投我们这台极核，选 CarWith 也能投九号／台铃。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Setting(Icons.Outlined.Info, Indigo, "握手流程", state.linkKind.handshake,
+                                        enabled = false)
+                                }
                                 Group("连接与画面") {
                                     Setting(Icons.Outlined.Share, Blue, "当前输出", state.model.title) { showOutput(Page.SETTINGS) }
                                     Rule()
@@ -291,10 +398,190 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
-                                    Text("用于本机 CarLife 与九号 5 寸。其他仪表使用各自的投屏预设。",
+                                    Text("用于本机 CarLife 预览与九号 5 寸。选择极核 AE4i Pro+ 时以“仪表帧率”为准，其他仪表使用各自的投屏预设。",
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Rule()
+                                    Setting(Icons.Outlined.Info, Indigo, "实际生效参数", "随开关实时计算")
+                                    Text(service?.effectiveConfig().orEmpty(),
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Rule()
+                                    Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo,
+                                        "快捷设置磁贴", "一键开始 / 结束投屏") { requestProjectionTile() }
+                                    Text("添加后从屏幕顶部下拉，点「开始投屏」即可在后台连接上次的仪表和 CarLife；再点一次结束。首次连接若需要 CarWith 授权，仍会打开相应界面。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Group("导航（在手机上打开）") {
+                                    Setting(Icons.Outlined.Search, Blue, "高德地图 · 骑行导航",
+                                        "在手机上打开骑行路线规划") {
+                                        openNavigation(this@MainActivity, amap = true)
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.Search, Indigo, "百度地图 · 骑行导航",
+                                        "在手机上打开骑行路线规划") {
+                                        openNavigation(this@MainActivity, amap = false)
+                                    }
+                                    Text("投到仪表的是 CarWith 的画面。CarWith 停在「CarLife 车机界面」时，里面只有车机版导航，换成骑行导航的唯一办法是让手机显示你要的页面：先在手机上打开骑行导航，再把 CarWith 切到「手机镜像 / 投屏」模式（不同版本叫法不同）。如果 CarWith 不支持整屏镜像，这一项只能在不经 CarLife 的直连输出下生效。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (state.model == InstrumentModel.ZEEHO_AE4I) {
+                                    Group("极核 AE4i Pro+ 输出") {
+                                    Setting(Icons.Outlined.Settings, Indigo, "CarLife 画布跟随仪表",
+                                        if (state.carlifeNativeCanvas) "同比例（消除黑边）" else "标准 848×480",
+                                        enabled = idle, trailing = {
+                                            Switch(checked = state.carlifeNativeCanvas, onCheckedChange = {
+                                                service?.selectCarlifeNativeCanvas(it)
+                                            })
+                                        })
+                                    Text("开启后向 CarWith 申请仪表同比例画布（AE4i 为 1024×484，放大 2 倍到 2048×968 正好无黑边，负载仅 1/4）。若帧率仍低，再开下面的原生全尺寸档尝试。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Setting(Icons.Outlined.Settings, Indigo, "原生全尺寸画布",
+                                        if (state.carlifeFullNative) "2048×968（高负载）" else "同比例减半（推荐）",
+                                        enabled = idle && state.carlifeNativeCanvas, trailing = {
+                                            Switch(checked = state.carlifeFullNative, onCheckedChange = {
+                                                service?.selectCarlifeFullNative(it)
+                                            })
+                                        })
+                                    Text("仅在“画布跟随仪表”开启时有效。开启后直接申请 2048×968，画面最清晰但 CarWith 渲染负载大，实测可能只有 5–6 帧。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+                                        var rateExpanded by remember { mutableStateOf(false) }
+                                        Box {
+                                            Setting(ImageVector.vectorResource(R.drawable.ic_frame_speed), Indigo,
+                                                "仪表帧率", "${state.zeehoFps} FPS", enabled = !state.outputRunning) { rateExpanded = true }
+                                            DropdownMenu(rateExpanded, { rateExpanded = false }) {
+                                                listOf(30, 45, 60, 25).forEach { value ->
+                                                    DropdownMenuItem(text = { Text("$value FPS") }, onClick = {
+                                                        service?.selectZeehoFps(value); rateExpanded = false
+                                                    })
+                                                }
+                                            }
+                                        }
+                                        Text("30 是本版的最低保证帧率：手机端 CarLife 画布、手机编码、仪表逐帧拉取都按 30 走，画面里每帧都是新内容。45/60 会把帧率一起写进 CarLife 画布申请——手机若支持就真的 60 帧，若不支持，日志里 VIDEO_INIT_DONE 会回报实际协商值，不会像旧版那样直接启动失败（旧版是代码把上限写死在 30 才报错的）。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
+                                        var bitrateExpanded by remember { mutableStateOf(false) }
+                                        Box {
+                                            Setting(Icons.Outlined.Share, Indigo, "视频码率",
+                                                if (state.zeehoBitrate == 0) "自动（${(if (state.zeehoLowLoad) minOf(StreamProfile.automaticBitrate(state.zeehoFps), 12_000_000) else StreamProfile.automaticBitrate(state.zeehoFps)) / 1_000_000} Mbit/s）"
+                                                else "${state.zeehoBitrate} Mbit/s", enabled = !state.outputRunning) { bitrateExpanded = true }
+                                            DropdownMenu(bitrateExpanded, { bitrateExpanded = false }) {
+                                                listOf(0, 12, 15, 18, 24, 30).forEach { value ->
+                                                    DropdownMenuItem(text = {
+                                                        Text(if (value == 0) "自动（随帧率，上限 24）" else "$value Mbit/s")
+                                                    }, onClick = { service?.selectZeehoBitrate(value); bitrateExpanded = false })
+                                                }
+                                            }
+                                        }
+                                        Rule()
+                                        var codecExpanded by remember { mutableStateOf(false) }
+                                        Box {
+                                            Setting(Icons.Outlined.Settings, Indigo, "H.264 档位",
+                                                com.example.carwithin.vendor.media.AvcProfile.label(
+                                                    if (state.zeehoMainProfile) com.example.carwithin.vendor.media.AvcProfile.MAIN
+                                                    else com.example.carwithin.vendor.media.AvcProfile.BASELINE),
+                                                enabled = !state.outputRunning) { codecExpanded = true }
+                                            DropdownMenu(codecExpanded, { codecExpanded = false }) {
+                                                listOf(false, true).forEach { main ->
+                                                    DropdownMenuItem(text = {
+                                                        Text(com.example.carwithin.vendor.media.AvcProfile.label(
+                                                            if (main) com.example.carwithin.vendor.media.AvcProfile.MAIN
+                                                            else com.example.carwithin.vendor.media.AvcProfile.BASELINE))
+                                                    }, onClick = { service?.selectZeehoMainProfile(main); codecExpanded = false })
+                                                }
+                                            }
+                                        }
+                                        Rule()
+                                        Setting(Icons.Outlined.Settings, Indigo, "低负载输出",
+                                            if (state.zeehoLowLoad) "1024×484（推荐）" else "2048×968（高负载）",
+                                            enabled = !state.outputRunning, trailing = {
+                                                Switch(checked = state.zeehoLowLoad, onCheckedChange = {
+                                                    service?.selectZeehoLowLoad(it)
+                                                })
+                                            })
+                                        Setting(Icons.Outlined.Settings, Indigo, "GPU 直出通道",
+                                            if (state.zeehoDirect) "已开启（硬件解码直通编码器）" else "已关闭（位图中转）",
+                                            enabled = !state.outputRunning && !state.carLifeRunning, trailing = {
+                                                Switch(checked = state.zeehoDirect, onCheckedChange = {
+                                                    service?.selectZeehoDirect(it)
+                                                })
+                                            })
+                                        Text("开启后 CarLife 的 H.264 直接硬解到编码器的 Surface，GL 采样时顺便上屏，全链路不碰 CPU 像素。这是本版提帧率的关键：旧版每帧要做 YUV→int[]→Bitmap→Canvas→纹理四步，1024×484 每帧吃掉 15–25 ms，所以只有 15–25 帧。若画面异常（比如上下颠倒），把这一项关掉即可回到旧路径。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
+                                        Text("低负载档让媒体协商和 H.264 编码都用 1024×484（与仪表 2048×968 同比例，放大 2 倍正好满屏）。像素量只有 1/4，帧率明显更高；关闭则回到 2048×968 原生分辨率。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
+                                        Setting(Icons.Outlined.Settings, Indigo, "声音留在手机",
+                                            if (state.keepAudioOnPhone) "已开启（外放与麦克风都留在手机）" else "已关闭（由系统与 CarWith 决定）",
+                                            trailing = {
+                                                Switch(checked = state.keepAudioOnPhone, onCheckedChange = {
+                                                    service?.selectKeepAudio(it)
+                                                })
+                                            })
+                                        Text("CarWith 连上后会把音频栈切进通话语境、打开蓝牙 SCO，并把外放和麦克风让给“车机”。而这台“车机”就是本应用，它没有音频出口——声音于是等于消失，麦克风也不再是手机的。开启这一项后，投屏期间每 2 秒把通话音路钉回手机外放并关闭 SCO，通话与语音输入都留在手机上，媒体声音也跟着回到手机；每次修正与每次音频设备变化都会写进连接日志，“音频状态”可以随时核对。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        var audioText by remember { mutableStateOf("") }
+                                        Setting(Icons.Outlined.Refresh, Indigo, "音频状态",
+                                            if (audioText.isEmpty()) "查看当前声音走哪条路" else "重新读取") {
+                                            audioText = service?.audioSnapshot().orEmpty()
+                                        }
+                                        if (audioText.isNotEmpty()) {
+                                            Text(audioText, modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                                                                Text("按键映射（实验）：摇杆按键可能以 Android 系统按键到达手机。先在“极核按键采集”里按一遍，导出后把 keycode 发回；映射只在手机端合成 CarLife 触控，不向仪表发指令。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        var mapping by remember { mutableStateOf(ZeehoInputBridge.load(this@MainActivity)) }
+                                        ZeehoInputBridge.actions().forEach { action ->
+                                            var keyExpanded by remember { mutableStateOf(false) }
+                                            val bound = mapping.entries.firstOrNull { it.value == action }?.key ?: 0
+                                            Box {
+                                                Setting(Icons.Outlined.Settings, Indigo,
+                                                    ZeehoInputBridge.actionName(action),
+                                                    if (bound == 0) "未映射" else "按键码 $bound") { keyExpanded = true }
+                                                DropdownMenu(keyExpanded, { keyExpanded = false }) {
+                                                    val candidates = (listOf(4, 19, 20, 21, 22, 23, 24, 25, 66, 82) +
+                                                        (0..32)).distinct().sorted()
+                                                    candidates.forEach { candidate ->
+                                                        DropdownMenuItem(text = {
+                                                            Text(if (candidate == 0) "未映射"
+                                                            else "$candidate ${KeyEvent.keyCodeToString(candidate)}")
+                                                        }, onClick = {
+                                                            val next = LinkedHashMap(mapping)
+                                                            next.entries.removeIf { it.value == action }
+                                                            if (candidate > 0) next[candidate] = action
+                                                            ZeehoInputBridge.save(this@MainActivity, next)
+                                                            mapping = next
+                                                            keyExpanded = false
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 Group("更新") {
                                     Setting(Icons.Outlined.Refresh, Blue, "自动检查更新", trailing = {
@@ -313,6 +600,10 @@ class MainActivity : ComponentActivity() {
                                     }
                                     Rule()
                                     Setting(Icons.Outlined.Build, Indigo, "诊断与实验") { page = Page.DIAGNOSTICS }
+                                    Rule()
+                                    if (state.model == InstrumentModel.ZEEHO_AE4I) {
+                                        Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo, "极核按键采集") { page = Page.CAPTURE }
+                                    }
                                     Rule()
                                     Setting(Icons.Outlined.Info, Blue, "关于", BuildConfig.VERSION_NAME) { page = Page.ABOUT }
                                 }
@@ -368,11 +659,25 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 Group("连接日志") {
+                                    val context = LocalContext.current
+                                    Button(onClick = {
+                                        val text = service?.exportLogs().orEmpty()
+                                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("CarWithin 连接日志", text))
+                                        Toast.makeText(context, "日志已复制（${text.length} 字）", Toast.LENGTH_SHORT).show()
+                                    }, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                                        Text("复制全部日志")
+                                    }
+                                    Text("最新 80 条，重复行自动合并，复制上限 9000 字，可直接粘贴发送。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     if (state.logs.isEmpty()) Text("暂无日志", Modifier.padding(16.dp))
                                     else state.logs.forEach { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 7.dp),
                                         style = MaterialTheme.typography.bodySmall) }
                                 }
                             }
+                            Page.CAPTURE -> if (service != null) KeyCapture(service, state)
                             Page.FULLSCREEN -> Unit
                         }
                     }
@@ -443,6 +748,179 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
+    private fun KeyCapture(service: ProjectionService, state: ProjectionState) {
+        val capture by ZeehoKeyCapture.state.collectAsState()
+        val context = LocalContext.current
+        Group {
+            Text("连上极核 AE4i 仪表并开始投屏后，依次点各个按键、按下车把上对应的键。记录会一直累积（切换按键不会清空），采完点“导出并复制”。下面“入站帧普查”显示仪表实际发来的每一类命令，按键若走 PXC 一定会在那里冒出来。",
+                Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("当前状态：${if (state.connected) "仪表已连接" else "仪表未连接"} · ${if (state.outputRunning) "投屏进行中" else "投屏未开始"} · 原始帧钩子已见 ${service.rawFrameCount()} 帧 · 摇杆 MotionEvent ${capture.motions} 个",
+                Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("按键到达：应用窗口 ${capture.activityKeys} 次 · 无障碍 ${capture.accessibilityKeys} 次" +
+                if (capture.recentKeys.isEmpty()) "" else " · 最近 ${capture.recentKeys.first().substringAfter(' ')}",
+                Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Group("全屏按键监听（推荐）") {
+            Setting(Icons.Outlined.Settings, Blue, "进入全屏监听页", "占住前台并阻止息屏") {
+                startActivity(Intent(this@MainActivity, KeyCaptureActivity::class.java))
+            }
+            Text("仪表是蓝牙 HID 键盘（清单里 #170 ZEEHO-039419）。按键只会送到当前前台窗口，CarWith 投屏页常把焦点抢走，所以在本页按车把键可能一个都收不到。全屏监听页会一直留在前台、拦下所有按键，页内点选按键再按车把即可。若这一页的计数也是 0，说明按键被 CarWith 独占读取，应用层无法截获。",
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        val accessibility = if (resumed) service.accessibilityCaptureEnabled() else false
+        val accessibilityLive = ZeehoKeyAccessibilityService.connected
+        Group("全局按键采集（可选）") {
+            Setting(Icons.Outlined.Settings, if (accessibility) Blue else Indigo,
+                "无障碍按键监听",
+                when {
+                    accessibilityLive -> "已启用并在运行"
+                    accessibility -> "已开启但服务未连接 · 点此重开"
+                    else -> "未启用 · 点此开启"
+                }) {
+                startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            Text("Activity 只能收到本应用窗口聚焦时的按键。若车把按键没有出现在下面的“系统按键”分组，开启这项后即使 CarWith 在前台也能捕获 keycode；采集期间会拦截按键，避免返回键退出或断开投屏。只记录按键，不读取屏幕内容，采集完可在系统设置关闭。",
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        var deviceTick by remember { mutableStateOf(0) }
+        val inventory = remember(deviceTick) { InputInventory.describe() }
+        val pads = remember(deviceTick) { InputInventory.pads().size }
+        val remotes = remember(deviceTick) { InputInventory.remoteKeyboards().size }
+        Group("输入设备（诊断）") {
+            Text(inventory.trimEnd(), Modifier.padding(16.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Rule()
+            Setting(Icons.Outlined.Refresh, Indigo, "刷新输入设备",
+                "摇杆 $pads 个 · 极核键盘 $remotes 个") { deviceTick++ }
+            Text("极核仪表是作为蓝牙 HID 键盘出现在系统里的（名称含 ZEEHO，标注 ★按键候选）。它存在只说明“配对成功”，不代表按键送到我们——按键会先给当前前台窗口。若这里能看到 ZEEHO 键盘但按键计数一直是 0，请改用上面的全屏监听页再试。",
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        var hidText by remember { mutableStateOf("") }
+        var capsText by remember { mutableStateOf("") }
+        var mediaOn by remember { mutableStateOf(MediaKeys.isRunning()) }
+        val hidPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+            hidText = BluetoothHid.describe(this@MainActivity)
+        }
+        Group("蓝牙 HID 连接状态") {
+            Text(if (hidText.isEmpty()) "按键只可能走三条路：蓝牙 HID、媒体键（AVRCP/消费类 HID）、或 PXC 反控帧。入站普查已经证明 PXC 里没有按键，所以只剩前两条。这里先看仪表到底“已连接”还是只“已配对”，再看它声明了哪些键。"
+                else hidText,
+                Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Rule()
+            Setting(Icons.Outlined.Refresh, Indigo, "读取蓝牙 HID 状态",
+                if (BluetoothHid.needsPermission(this@MainActivity)) "需要授权" else "立即检查") {
+                if (BluetoothHid.needsPermission(this@MainActivity))
+                    hidPermission.launch(BluetoothHid.PERMISSION)
+                else hidText = BluetoothHid.describe(this@MainActivity)
+            }
+            Rule()
+            Setting(Icons.Outlined.Build, Indigo, "读取 HID 按键能力",
+                if (capsText.isEmpty()) "看仪表到底声明了哪些键" else "重新读取") {
+                capsText = runCatching { HidCapabilities.describe() }.getOrDefault("读取失败")
+            }
+            Rule()
+            Setting(Icons.Outlined.PlayArrow, if (mediaOn) Blue else Indigo, "媒体键通道",
+                if (mediaOn) "正在监听（媒体会话 + 音量）" else "未开启（采集时会自动开启）") {
+                mediaOn = MediaKeys.toggle(this@MainActivity)
+            }
+        }
+        if (capsText.isNotEmpty() || mediaOn) {
+            Group("HID 按键能力与媒体键") {
+                if (capsText.isNotEmpty()) {
+                    Text(capsText, Modifier.padding(16.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (mediaOn) {
+                    Rule()
+                    Text("媒体键通道已开启：现在按车把上的键，若“按键到达”里的「媒体会话」变成非 0，说明仪表发的是播放/音量这类消费类按键；音量键只会在系统音量变化时被记到「音量变化」。注意：如果手机正在放音乐，媒体键会优先给播放器而不是本应用，采集时先暂停音乐。", 
+                        Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Group("选择要采集的按键") {
+            ZeehoKeyCapture.KEYS.forEachIndexed { index, key ->
+                if (index > 0) Rule()
+                val count = capture.samples.count { it.key == key }
+                val armed = capture.active && capture.armedKey == key
+                Setting(
+                    if (armed) Icons.Outlined.CheckCircle else Icons.Outlined.Settings,
+                    if (armed) Blue else Indigo,
+                    key,
+                    when {
+                        armed && count > 0 -> "采集中 · 已收到 $count 帧"
+                        armed -> "采集中 · 等待按键"
+                        count > 0 -> "$count 帧"
+                        else -> "点此开始采集"
+                    },
+                ) { service.armCapture(key) }
+            }
+        }
+        Group("入站帧普查（实时）") {
+            var tick by remember { mutableStateOf(0) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    kotlinx.coroutines.delay(1000)
+                    tick++
+                }
+            }
+            val summary = remember(tick) { ZeehoKeyCapture.censusSummary() }
+            val lines = remember(tick) { ZeehoKeyCapture.censusLines(8) }
+            Text(summary, Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall)
+            lines.forEach { line ->
+                Text(line, Modifier.padding(horizontal = 16.dp, vertical = 1.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text("按车把按键时，这里若冒出新的一行、或某行计数突增，就是按键帧；全程只有 0x70000001 / 0x70000000 / 0x40 / 0x72 这四种周期性命令，则说明仪表根本没有把按键下发到手机。",
+                Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Group("采集到的帧") {
+            if (capture.samples.isEmpty()) {
+                Text("暂无事件帧（已过滤心跳 ${capture.ignoredHeartbeats} 个）", Modifier.padding(16.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                Text("已过滤心跳 ${capture.ignoredHeartbeats} 个", Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                capture.samples.take(40).forEach { frame ->
+                    Text("+${frame.elapsedMs}ms ${frame.channel} · 0x${Integer.toHexString(frame.command)} · ${frame.length}字节",
+                        Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
+                    Text(frame.detail.ifEmpty { frame.hex }, Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (capture.samples.size > 40) Text("仅显示最近 40 帧，导出包含全部",
+                    Modifier.padding(horizontal = 16.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(onClick = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val text = service.captureText()
+                clipboard.setPrimaryClip(ClipData.newPlainText("极核按键采集", text))
+                Toast.makeText(context, "采集数据已复制（${text.length} 字）", Toast.LENGTH_SHORT).show()
+            }, modifier = Modifier.weight(1f)) { Text("导出并复制") }
+            Button(onClick = { service.stopCapture() }, enabled = capture.active, modifier = Modifier.weight(1f)) { Text("停止采集") }
+            Button(onClick = { service.clearCapture() }, modifier = Modifier.weight(1f)) { Text("清空") }
+        }
+    }
+
+    @Composable
     private fun Home(
         service: ProjectionService, state: ProjectionState, showOutput: () -> Unit, fullScreen: () -> Unit, showLiveSurface: Boolean,
     ) {
@@ -451,7 +929,7 @@ class MainActivity : ComponentActivity() {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.weight(1f)) {
                         Text("本机 CarLife", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                        Text("OPPO Car+", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Text(service.hostLabel(), color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall)
                     }
                     if (state.carLifeRunning) TextButton(onClick = fullScreen) { Text("全屏") }
@@ -472,10 +950,7 @@ class MainActivity : ComponentActivity() {
                 Button(
                     onClick = {
                         if (state.carLifeRunning) service.stopCarLife()
-                        else {
-                            service.startCarLife(withInstrument = true, canReconnect = hasWifiPermission())
-                            openCarPlus(this@MainActivity, service)
-                        }
+                        else startCarLifeAndHost(service, "启动本机 CarLife")
                     },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
@@ -573,15 +1048,51 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openCarPlus(activity: Activity, service: ProjectionService) {
-        val carPlus = "com.oplus.ocar"
-        val direct = Intent().setComponent(ComponentName(carPlus, "$carPlus.CarlifeActivity"))
-        if (runCatching { activity.startActivity(direct) }.isSuccess) return
-        val menu = packageManager.getLaunchIntentForPackage(carPlus)
-        if (menu != null && runCatching { activity.startActivity(menu) }.isSuccess) {
-            service.record("已打开 Car+，请进入 CarLife 连接界面")
+        // 入口跟「本机互联」选择走：选 OPPO 就只找 Car+，选 CarWith 就只找 CarWith。
+        CarLifeHosts.launch(activity, service.state.value.linkKind) { service.record(it) }
+    }
+
+    /**
+     * Open phone-side riding navigation.
+     *
+     * The instrument only ever shows whatever CarWith casts, so the useful action is to prepare
+     * the phone screen: launch the map app straight into bicycle routing, then the user picks
+     * CarWith's mirror mode. Falls back to the app's launcher intent when the URI scheme is not
+     * registered (older builds), and to the store when the app is missing.
+     */
+    private fun openNavigation(activity: Activity, amap: Boolean) {
+        val uri = if (amap)
+            "androidamap://route?sourceApplication=CarWithin&dev=1&t=3"
+        else
+            "baidumap://map/direction?mode=riding&src=CarWithin"
+        val pkg = if (amap) "com.autonavi.minimap" else "com.baidu.BaiduMap"
+        val direct = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(uri))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launched = runCatching { activity.startActivity(direct) }.isSuccess ||
+            runCatching {
+                activity.startActivity(
+                    activity.packageManager.getLaunchIntentForPackage(pkg)
+                        ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        ?: throw IllegalStateException("not installed"),
+                )
+            }.isSuccess
+        if (!launched) {
+            runCatching {
+                activity.startActivity(
+                    Intent(Intent.ACTION_VIEW, android.net.Uri.parse("market://search?q=$pkg"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+            Toast.makeText(activity, "未安装${if (amap) "高德" else "百度"}地图", Toast.LENGTH_SHORT).show()
         } else {
-            service.record("无法直接打开 Car+，请从系统车联界面手动进入 CarLife")
+            Toast.makeText(activity, "已在手机上打开骑行导航，切到 CarWith 手机镜像即可投到仪表",
+                Toast.LENGTH_LONG).show()
         }
+    }
+
+    companion object {
+        /** Quick Settings tile -> activity hand-off for a foreground-safe start. */
+        const val EXTRA_AUTO_START = "com.example.carwithin.AUTO_START"
     }
 }
 

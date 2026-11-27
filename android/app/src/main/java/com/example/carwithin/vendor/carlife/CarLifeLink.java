@@ -90,6 +90,8 @@ public final class CarLifeLink {
     static final int MSG_RECEIVER_ID = 98343;          // {1:uuid}
     static final int MSG_PHONE_CHALLENGE = 98376;      // {1:"2.0;"+32hex}
     static final int MSG_VERIFIED_PHONE_RESULT = 98378;// {1:bool}
+    static final int MSG_HU_AUTH_RESULT_ACK = 98380;    // 0x1804C，小米 4.1 准入回执
+    static final int MSG_HU_STATISTICS = 98343;         // 0x18027；旧 OPPO 流程把它当 RECEIVER_ID
     static final int MSG_FEATURES = 98386;             // {1:n, 2:{1:key,2:value}}
     static final int MSG_RSA_PUBLIC_KEY = 98411;       // {1:base64(X509)}
     static final int MSG_AES_RECEIVED_ACK = 98413;     // 空 body（加密后 16 字节）
@@ -99,7 +101,8 @@ public final class CarLifeLink {
     static final int MSG_MD_INFO = 65540;              // {4:brand, 14:model, 20:sdk}
     static final int MSG_VIDEO_INIT_DONE = 65544;      // {1:w, 2:h, 3:fps}
     static final int MSG_MD_AUTHEN_RESPONSE = 65609;   // {1:proof}
-    static final int MSG_MD_PHONE_ELIGIBLE = 65611;    // {1:bool}
+    static final int MSG_MD_PHONE_ELIGIBLE = 65611;    // {1:bool} / 0x1004B 手机准入
+    static final int MSG_MD_FEATURE_REQUEST = 65617;   // 0x10051，小米等 4.1 组件请求功能表
     static final int MSG_MD_START_ENCRYPT = 65642;
     static final int MSG_MD_AES_KEY = 65644;           // {1:base64(RSA 密文)}
     static final int MSG_MD_ENCRYPT_READY = 65646;
@@ -129,6 +132,7 @@ public final class CarLifeLink {
     // --------------------------------------------------------------- 状态
 
     private final Callback callback;
+    private final CarLifeProfile profile;
     private final int reqWidth;
     private final int reqHeight;
     private final int reqFps;
@@ -148,6 +152,10 @@ public final class CarLifeLink {
     private volatile boolean encryptionAsked;
     private volatile boolean aesAckSent;
     private volatile boolean mdEncryptReady;
+    private volatile boolean statisticsSent;
+    private volatile boolean featureRequested;
+    private volatile boolean featureResponseSent;
+    private volatile boolean peerAuthAccepted;
     private volatile boolean videoInitSent;
     private volatile boolean videoStarted;
     private String mdBrand = "";
@@ -161,6 +169,7 @@ public final class CarLifeLink {
     private volatile int canvasWidth;
     private volatile int canvasHeight;
     private volatile int canvasFps;
+    public int canvasFps(){return canvasFps;}
 
     private final java.util.ArrayDeque<int[]> touchQueue = new java.util.ArrayDeque<>();
     private volatile boolean touchThreadStarted;
@@ -170,7 +179,12 @@ public final class CarLifeLink {
     private final AtomicLong videoFrames = new AtomicLong();
 
     public CarLifeLink(Callback callback, int width, int height, int fps) {
+        this(callback, CarLifeProfile.OPPO, width, height, fps);
+    }
+
+    public CarLifeLink(Callback callback, CarLifeProfile profile, int width, int height, int fps) {
         this.callback = callback;
+        this.profile = profile == null ? CarLifeProfile.GENERIC : profile;
         this.reqWidth = width;
         this.reqHeight = height;
         this.reqFps = fps;
@@ -319,7 +333,8 @@ public final class CarLifeLink {
         daemon("carlife-hello", () -> {
             sleep(120);
             try {
-                sendCmd(MSG_VERSION, new Proto.Writer().int32(1, 4).int32(2, 0).toByteArray());
+                int minor = profile == CarLifeProfile.XIAOMI ? 1 : 0;
+                sendCmd(MSG_VERSION, new Proto.Writer().int32(1, 4).int32(2, minor).toByteArray());
             } catch (IOException e) {
                 d("发送版本协商失败：" + e);
             }
@@ -331,6 +346,7 @@ public final class CarLifeLink {
             case MSG_MD_VERSION: return "MD_VERSION";
             case MSG_MD_INFO: return "MD_INFO";
             case MSG_MD_PHONE_ELIGIBLE: return "MD_PHONE_ELIGIBLE";
+            case MSG_MD_FEATURE_REQUEST: return "MD_FEATURE_REQUEST";
             case MSG_MD_AUTHEN_RESPONSE: return "MD_AUTHEN_RESPONSE";
             case MSG_MD_START_ENCRYPT: return "MD_RSA_PUBLIC_KEY_REQ";
             case MSG_MD_AES_KEY: return "MD_AES_KEY";
@@ -341,9 +357,10 @@ public final class CarLifeLink {
             case MSG_RECEIVER_INFO: return "HU_RECEIVER_INFO";
             case MSG_VIDEO_INIT: return "HU_VIDEO_INIT";
             case MSG_VIDEO_START: return "HU_VIDEO_START";
-            case MSG_RECEIVER_ID: return "HU_RECEIVER_ID";
+            case MSG_RECEIVER_ID: return "HU_STATISTICS/RECEIVER_ID";
             case MSG_PHONE_CHALLENGE: return "HU_PHONE_CHALLENGE";
             case MSG_VERIFIED_PHONE_RESULT: return "HU_VERIFIED_PHONE_RESULT";
+            case MSG_HU_AUTH_RESULT_ACK: return "HU_AUTH_RESULT_ACK";
             case MSG_FEATURES: return "HU_FEATURES";
             case MSG_RSA_PUBLIC_KEY: return "HU_RSA_PUBLIC_KEY";
             case MSG_AES_RECEIVED_ACK: return "HU_AES_RECEIVED_ACK";
@@ -439,6 +456,7 @@ public final class CarLifeLink {
                 int v = Proto.Reader.intField(body, 1, 0);
                 versionMatched = (v == 1);
                 state("版本协商：" + (versionMatched ? "匹配" : "不匹配(" + v + ")"));
+                if (versionMatched) sendStatisticsIfNeeded();
                 maybeChallenge();
                 break;
             }
@@ -452,6 +470,7 @@ public final class CarLifeLink {
                 mdModel = nullToEmpty(Proto.Reader.strField(body, 14));
                 mdSdk = nullToEmpty(Proto.Reader.strField(body, 20));
                 d("手机信息 brand=" + mdBrand + " model=" + mdModel + " sdk=" + mdSdk);
+                if (profile == CarLifeProfile.XIAOMI) sendXiaomiInfo();
                 maybeChallenge();
                 break;
             }
@@ -473,10 +492,16 @@ public final class CarLifeLink {
                     close("手机身份证明校验失败");
                     return;
                 }
-                sendCmd(MSG_RECEIVER_INFO, receiverInfo());
-                sendCmd(MSG_RECEIVER_ID, new Proto.Writer()
-                        .str(1, UUID.randomUUID().toString()).toByteArray());
-                askContentEncryption();
+                if (profile == CarLifeProfile.XIAOMI) {
+                    // 小米 4.1：认证结果后等 0x1004B 准入和 0x10051 功能请求；
+                    // 0x18027 已经是统计包，不能再当 UUID 通道使用。
+                    sendFeaturesIfAuthenticated();
+                } else {
+                    sendCmd(MSG_RECEIVER_INFO, receiverInfo());
+                    sendCmd(MSG_RECEIVER_ID, new Proto.Writer()
+                            .str(1, UUID.randomUUID().toString()).toByteArray());
+                    askContentEncryption();
+                }
                 break;
             }
             case MSG_MD_PHONE_ELIGIBLE: {
@@ -484,6 +509,20 @@ public final class CarLifeLink {
                 state("手机资格：" + (eligible ? "通过" : "被拒绝"));
                 if (!eligible) {
                     close("手机端拒绝本次会话");
+                    break;
+                }
+                if (profile == CarLifeProfile.XIAOMI && !peerAuthAccepted) {
+                    peerAuthAccepted = true;
+                    sendCmd(MSG_HU_AUTH_RESULT_ACK, new byte[0]);
+                    sendFeaturesIfAuthenticated();
+                    maybeRequestVideo();
+                }
+                break;
+            }
+            case MSG_MD_FEATURE_REQUEST: {
+                if (profile == CarLifeProfile.XIAOMI) {
+                    featureRequested = true;
+                    sendFeaturesIfAuthenticated();
                 }
                 break;
             }
@@ -534,10 +573,7 @@ public final class CarLifeLink {
                     return;
                 }
                 mdEncryptReady = true;
-                videoInitSent = true;
-                sendCmd(MSG_VIDEO_INIT, new Proto.Writer()
-                        .int32(1, reqWidth).int32(2, reqHeight).int32(3, reqFps).toByteArray());
-                state("请求画布 " + reqWidth + "x" + reqHeight + "@" + reqFps);
+                maybeRequestVideo();
                 break;
             }
             case MSG_VIDEO_INIT_DONE: {
@@ -597,6 +633,79 @@ public final class CarLifeLink {
             state("已声明内容加密能力");
         } catch (IOException e) {
             d("发送能力声明失败：" + e);
+        }
+    }
+
+    /** 小米 4.1 在版本匹配后立即要一份统计信息；OPPO 旧流程不发送。 */
+    private void sendStatisticsIfNeeded() {
+        if (profile != CarLifeProfile.XIAOMI || statisticsSent) return;
+        try {
+            sendCmd(MSG_HU_STATISTICS, new Proto.Writer()
+                    .str(1, "CarWithin")
+                    .str(2, "1.0.0")
+                    .int32(3, 1)
+                    .str(4, "29999999")
+                    .int32(5, 1)
+                    .int32(6, 0)
+                    .int32(7, 0)
+                    .toByteArray());
+            statisticsSent = true;
+            d("已发送小米统计信息");
+        } catch (IOException e) {
+            d("发送统计信息失败：" + e);
+        }
+    }
+
+    /** 小米 4.1 的 HU_INFO 字段布局与 OPPO 不同。 */
+    private void sendXiaomiInfo() {
+        try {
+            sendCmd(MSG_RECEIVER_INFO, new Proto.Writer()
+                    .str(1, "Android")
+                    .str(4, "CarWithin")
+                    .str(14, "Xiaomi")
+                    .str(20, "CarWith")
+                    .toByteArray());
+            d("已发送小米车机信息");
+        } catch (IOException e) {
+            d("发送车机信息失败：" + e);
+        }
+    }
+
+    /** 小米 4.1 等功能请求 + 认证通过 + 手机准入后回复功能表。 */
+    private void sendFeaturesIfAuthenticated() {
+        if (profile != CarLifeProfile.XIAOMI || !phoneVerified || !featureRequested || featureResponseSent) {
+            return;
+        }
+        try {
+            Proto.Writer encryption = new Proto.Writer()
+                    .str(1, "CONTENT_ENCRYPTION").int32(2, 1);
+            Proto.Writer resolution = new Proto.Writer()
+                    .str(1, "DISABLE_RESOLUTION_OPTION").int32(2, 1);
+            Proto.Writer body = new Proto.Writer()
+                    .int32(1, 2)
+                    .message(2, encryption.toByteArray())
+                    .message(2, resolution.toByteArray());
+            sendCmd(MSG_FEATURES, body.toByteArray());
+            featureResponseSent = true;
+            state("已声明小米 4.1 功能（加密 + 保留请求尺寸）");
+            d("已发送小米 4.1 功能表");
+        } catch (IOException e) {
+            d("发送小米功能表失败：" + e);
+        }
+    }
+
+    /** 小米必须等手机准入；OPPO 沿用加密就绪即请求画布。 */
+    private void maybeRequestVideo() {
+        if (videoInitSent || !mdEncryptReady || !aesAckSent) return;
+        if (profile == CarLifeProfile.XIAOMI && !peerAuthAccepted) return;
+        try {
+            videoInitSent = true;
+            sendCmd(MSG_VIDEO_INIT, new Proto.Writer()
+                    .int32(1, reqWidth).int32(2, reqHeight).int32(3, reqFps).toByteArray());
+            state("请求画布 " + reqWidth + "x" + reqHeight + "@" + reqFps);
+        } catch (IOException e) {
+            videoInitSent = false;
+            d("请求画布失败：" + e);
         }
     }
 

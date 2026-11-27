@@ -9,12 +9,18 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.wifi.p2p.WifiP2pDevice
 import android.os.Binder
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.Surface
 import com.example.carwithin.vendor.carlife.CarLifeLink
+import com.example.carwithin.vendor.carlife.CarLifeProfile
 import com.example.carwithin.vendor.media.H264Decoder
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +40,19 @@ internal data class ProjectionState(
     val outputRunning: Boolean = false,
     val testPattern: Boolean = false,
     val fps: Int = 20,
+    /** 手机侧互联实现，独立于 [model]（仪表侧实现）由用户选择。 */
+    val linkKind: LinkKind = LinkKind.OPPO,
+    val zeehoFps: Int = 30,
+    val zeehoBitrate: Int = 0,
+    val zeehoMainProfile: Boolean = false,
+    /** AE4i: encode/negotiate 1024×484 instead of 2048×968 (four times fewer pixels). */
+    val zeehoLowLoad: Boolean = true,
+    /** GPU 直出：硬件解码直接进编码器，关掉可回到位图路径做对比。 */
+    val zeehoDirect: Boolean = true,
+    /** 投屏时把通话/麦克风固定在手机上，不跟仪表走。 */
+    val keepAudioOnPhone: Boolean = true,
+    val carlifeNativeCanvas: Boolean = true,
+    val carlifeFullNative: Boolean = false,
     val model: InstrumentModel = InstrumentModel.NINEBOT_FIVE,
     val logs: List<String> = emptyList(),
 )
@@ -57,13 +76,28 @@ class ProjectionService : Service() {
     private var foreground = false
     private var autoOutput = false
     private val settings by lazy { getSharedPreferences("projection", MODE_PRIVATE) }
+    private val carLifeProfile: CarLifeProfile get() = state.value.linkKind.profile
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
+        // Version banner first: every exported log must show which build produced it.
+        record("CarWithin ${appVersion()} 启动（Android ${Build.VERSION.SDK_INT}）")
+        // CarLifeLink 的握手/帧级日志接入应用内连接日志，便于导出分析。
+        CarLifeLink.setSink { message -> record("[CarLife] $message") }
 
         val savedModel = InstrumentModel.entries.find { it.name == settings.getString("model", null) }
         mutableState.update {
             it.copy(fps = settings.getInt("fps", 20).takeIf { fps -> fps in listOf(20, 25, 30) } ?: 20,
+                zeehoFps = settings.getInt("zeeho_fps", 30).takeIf { fps -> fps in listOf(25, 30, 45, 60) } ?: 30,
+                zeehoBitrate = settings.getInt("zeeho_bitrate", 0).takeIf { it in listOf(0, 12, 15, 18, 24, 30) } ?: 0,
+                zeehoMainProfile = settings.getBoolean("zeeho_main_profile", false),
+                zeehoLowLoad = settings.getBoolean("zeeho_low_load", true),
+                zeehoDirect = settings.getBoolean("zeeho_direct", true),
+                keepAudioOnPhone = settings.getBoolean("keep_audio_phone", true),
+                carlifeNativeCanvas = settings.getBoolean("carlife_native_canvas", true),
+                carlifeFullNative = settings.getBoolean("carlife_full_native", false),
+                linkKind = LinkKind.of(settings.getString("link_kind", null)),
                 model = savedModel ?: it.model)
         }
         p2p = P2pController(this, object : P2pController.Listener {
@@ -96,11 +130,29 @@ class ProjectionService : Service() {
     override fun onBind(intent: Intent): IBinder = LocalBinder()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) {
-            stopOutput()
-            stopCarLife()
+        when (intent?.action) {
+            STOP -> {
+                stopOutput()
+                stopCarLife()
+            }
+            ACTION_TOGGLE -> toggleProjection()
         }
         return START_NOT_STICKY
+    }
+
+    /** Quick Settings tile: one tap starts the full chain, the next tap stops it. */
+    private fun toggleProjection() {
+        // Tile taps enter through startForegroundService; post the notification before any work.
+        keepRunning()
+        if (output != null || source != null) {
+            record("快捷磁贴：结束投屏")
+            stopOutput("已通过快捷磁贴结束投屏")
+            stopCarLife()
+            if (output == null && source == null) setTileActive(false)
+        } else {
+            record("快捷磁贴：开始投屏")
+            startCarLife(withInstrument = true, canReconnect = true)
+        }
     }
 
     internal fun scan() = p2p.scan()
@@ -109,6 +161,17 @@ class ProjectionService : Service() {
         if (state.value.connecting || route != null) return
         mutableState.update { it.copy(model = model) }
         settings.edit().putString("model", model.name).apply()
+    }
+
+    /**
+     * 手机侧互联类型。它只影响 CarLife 握手与车联入口；仪表侧逻辑由 [selectModel] 单独决定。
+     * 会话进行中不允许切换，避免握手参数与已建立的链路不一致。
+     */
+    internal fun selectLinkKind(kind: LinkKind) {
+        if (source != null || output != null || state.value.connecting) return
+        mutableState.update { it.copy(linkKind = kind) }
+        settings.edit().putString("link_kind", kind.name).apply()
+        record("本机互联已切换：${kind.title}")
     }
 
     internal fun connect(device: WifiP2pDevice) {
@@ -126,11 +189,96 @@ class ProjectionService : Service() {
         settings.edit().putInt("fps", fps).apply()
     }
 
+    internal fun selectZeehoFps(fps: Int) {
+        // 45/60 会同时写进 CarLife 画布申请；手机若只给 30，日志里的 VIDEO_INIT_DONE 会回报实际值，
+        // 不会像旧版那样直接抛异常导致“无法启动投屏”（旧版把上限写死在 30）。
+        if (output != null || fps !in listOf(25, 30, 45, 60)) return
+        mutableState.update { it.copy(zeehoFps = fps) }
+        settings.edit().putInt("zeeho_fps", fps).apply()
+    }
+
+    internal fun selectKeepAudio(enabled: Boolean) {
+        mutableState.update { it.copy(keepAudioOnPhone = enabled) }
+        settings.edit().putBoolean("keep_audio_phone", enabled).apply()
+        if (!enabled) AudioKeeper.stop() else if (output != null) AudioKeeper.start(this) { record(it) }
+    }
+
+    internal fun audioSnapshot(): String = AudioKeeper.snapshot(this)
+
+    internal fun selectZeehoDirect(enabled: Boolean) {
+        if (output != null || source != null) return
+        mutableState.update { it.copy(zeehoDirect = enabled) }
+        settings.edit().putBoolean("zeeho_direct", enabled).apply()
+    }
+
+    internal fun selectZeehoBitrate(mbps: Int) {
+        if (output != null || mbps !in listOf(0, 12, 15, 18, 24, 30)) return
+        mutableState.update { it.copy(zeehoBitrate = mbps) }
+        settings.edit().putInt("zeeho_bitrate", mbps).apply()
+    }
+
+    internal fun selectZeehoMainProfile(enabled: Boolean) {
+        if (output != null) return
+        mutableState.update { it.copy(zeehoMainProfile = enabled) }
+        settings.edit().putBoolean("zeeho_main_profile", enabled).apply()
+    }
+
+    /** 1024×484 keeps the same aspect ratio as the instrument and cuts encoder load by 4x. */
+    internal fun selectZeehoLowLoad(enabled: Boolean) {
+        if (output != null) return
+        mutableState.update { it.copy(zeehoLowLoad = enabled) }
+        settings.edit().putBoolean("zeeho_low_load", enabled).apply()
+    }
+
+    /** 大尺寸仪表（AE4i）向 CarWith 申请与仪表同比例的画布，消除左右黑边；关闭时回落到 848×480。 */
+    internal fun selectCarlifeNativeCanvas(enabled: Boolean) {
+        if (source != null || output != null) return
+        mutableState.update { it.copy(carlifeNativeCanvas = enabled) }
+        settings.edit().putBoolean("carlife_native_canvas", enabled).apply()
+    }
+
+    /** 高性能档：直接申请仪表原生 2048×968 画布；默认关闭（同比例减半更流畅）。 */
+    internal fun selectCarlifeFullNative(enabled: Boolean) {
+        if (source != null || output != null) return
+        mutableState.update { it.copy(carlifeFullNative = enabled) }
+        settings.edit().putBoolean("carlife_full_native", enabled).apply()
+    }
+
+    /**
+     * AE4i 画布尺寸策略：向 CarWith 申请多大画布由这里决定。
+     * 2048×968 会让 CarWith 端按 200 万像素渲染+编码，实测帧率掉到 5–6。
+     * 1024×484 与 2048×968 完全同比例，像素量仅 1/4，FIT 到仪表正好 2 倍放大，
+     * 既保留无黑边又把负载降下来。fullNative 档保留 2048×968 供高性能手机尝试。
+     */
+    private fun requestedCanvas(): Pair<Int, Int> {
+        val state = state.value
+        // 仅适配版仪表（极核 AE4i Pro+）会改变 CarLife 画布；其余输出保持原版 848×480。
+        if (state.model != InstrumentModel.ZEEHO_AE4I) return InstrumentOutput.WIDTH to InstrumentOutput.HEIGHT
+        if (!state.carlifeNativeCanvas || state.model.profile.width() <= InstrumentOutput.WIDTH)
+            return InstrumentOutput.WIDTH to InstrumentOutput.HEIGHT
+        val w = state.model.profile.width()
+        val h = state.model.profile.height()
+        // 同比例减半：仅在宽高都为偶数且减半后仍 > 标准画布时使用。
+        val halfW = w / 2
+        val halfH = h / 2
+        return if (state.carlifeFullNative || halfW < InstrumentOutput.WIDTH || halfH < InstrumentOutput.HEIGHT)
+            w to h
+        else halfW to halfH
+    }
+
     internal fun startCarLife(withInstrument: Boolean = false, canReconnect: Boolean = false) {
         if (source != null) return
         if (state.value.testPattern) stopOutput()
         keepRunning()
-        val session = CarLifeSession(state.value.fps)
+        record("CarLife 模式：${profileLabel(carLifeProfile)} · 仪表 ${state.value.model.title}")
+        val (canvasWidth, canvasHeight) = requestedCanvas()
+        // CarLife 画布帧率就是手机端的出帧上限：仪表帧率设 45/60 时必须一起申请，否则手机只发 30 帧，
+        // 仪表端再怎么加档也只是重复帧。手机若拒绝更高帧率，VIDEO_INIT_DONE 会回报实际值。
+        val canvasFps = if (state.value.model == InstrumentModel.ZEEHO_AE4I) state.value.zeehoFps else state.value.fps
+        record("请求 CarLife 画布：${canvasWidth}×${canvasHeight}@${canvasFps}" +
+            (if (canvasWidth > InstrumentOutput.WIDTH)
+                "（同比例适配仪表，FIT 放大消除黑边，负载更低）" else "（标准 848×480）"))
+        val session = CarLifeSession(canvasFps, carLifeProfile, canvasWidth, canvasHeight)
         source = session
         autoOutput = withInstrument
         session.attach(previewSurface)
@@ -190,6 +338,68 @@ class ProjectionService : Service() {
         releaseForegroundIfIdle()
     }
 
+    /** 仪表侧实际使用的编码档位：只有适配版 AE4i 使用本项目的低负载/帧率/码率策略。 */
+    private fun outputProfile(settings: ProjectionState): StreamProfile {
+        val model = settings.model
+        return when (model) {
+            InstrumentModel.NINEBOT_FIVE -> StreamProfile(model.profile.width(), model.profile.height(), settings.fps,
+                model.profile.bitrate(), 0, StreamProfile.Scale.FIT)
+            InstrumentModel.ZEEHO_AE4I -> {
+                // 1024×484 does not need the full 18 Mbps automatic rate; a lower rate leaves
+                // headroom on Wi-Fi Direct and makes the 20–60 FPS range less bursty.
+                val bitrate = if (settings.zeehoBitrate == 0) {
+                    val auto = StreamProfile.automaticBitrate(settings.zeehoFps)
+                    if (settings.zeehoLowLoad) minOf(auto, 12_000_000) else auto
+                } else settings.zeehoBitrate * 1_000_000
+                val avc = if (settings.zeehoMainProfile) com.example.carwithin.vendor.media.AvcProfile.MAIN
+                else com.example.carwithin.vendor.media.AvcProfile.BASELINE
+                val base = model.profile
+                // 低负载档：媒体协商和编码都用 1024×484（与仪表 2048×968 同比例，1/4 像素）。
+                val sized = if (settings.zeehoLowLoad && base.width() > InstrumentOutput.WIDTH)
+                    base.withDimensions(base.width() / 2, base.height() / 2) else base
+                sized.withVideo(settings.zeehoFps, bitrate, avc, true)
+            }
+            else -> model.profile
+        }
+    }
+
+    /**
+     * 界面上展示的「真实生效参数」：与 [startCarLife] / [startOutput] 用的是同一套计算，
+     * 不是另一份文案，所以改开关后这里显示什么，投屏时就是什么。
+     */
+    internal fun effectiveConfig(): String {
+        val settings = state.value
+        val (canvasW, canvasH) = requestedCanvas()
+        val canvasFps = if (settings.model == InstrumentModel.ZEEHO_AE4I) settings.zeehoFps else settings.fps
+        val profile = outputProfile(settings)
+        val adapted = settings.model == InstrumentModel.ZEEHO_AE4I
+        return buildString {
+            append("手机互联：").append(settings.linkKind.title)
+            append("（").append(settings.linkKind.handshake).append("）\n")
+            append("仪表输出：").append(settings.model.title)
+            append(if (adapted) "（适配版流程）" else "（原版流程）").append('\n')
+            append("CarLife 画布：").append(canvasW).append('×').append(canvasH)
+            append('@').append(canvasFps).append(" FPS")
+            if (settings.carLifeRunning && settings.width > 0 && settings.height > 0)
+                append("（手机已协商 ").append(settings.width).append('×').append(settings.height).append("）")
+            append(if (adapted) "" else "（原版固定值）").append('\n')
+            append("仪表编码：").append(profile.width()).append('×').append(profile.height())
+            append('@').append(profile.fps()).append(" FPS · ")
+            if (profile.codec() == StreamProfile.Codec.JPEG)
+                append("JPEG（质量 ").append(profile.jpegQuality()).append("）")
+            else append("H.264 ").append(com.example.carwithin.vendor.media.AvcProfile.label(profile.avcProfile()))
+                .append(" / L").append(profile.avcLevel())
+            append(" · ").append(profile.bitrate() / 1000).append(" kbps · ").append(profile.label()).append('\n')
+            if (adapted) {
+                append("取帧方式：")
+                append(if (settings.zeehoDirect) "硬件解码直通编码器（GPU 直出）" else "位图中转")
+                append("\n声音：").append(if (settings.keepAudioOnPhone) "留在手机" else "交给系统与车机")
+            } else {
+                append("取帧方式：位图中转（原版）")
+            }
+        }
+    }
+
     internal fun startOutput(testPattern: Boolean) {
         val target = route ?: return
         if ((!testPattern && source == null) || output != null) return
@@ -197,10 +407,17 @@ class ProjectionService : Service() {
         lateinit var session: InstrumentOutput
         val settings = state.value
         val model = settings.model
-        val profile = if (model == InstrumentModel.NINEBOT_FIVE) {
-            StreamProfile(model.profile.width(), model.profile.height(), settings.fps,
-                model.profile.bitrate(), 0, StreamProfile.Scale.FIT)
-        } else model.profile
+        val adapted = model == InstrumentModel.ZEEHO_AE4I
+        val profile = outputProfile(settings)
+        val inputHook: (String, Int, ByteArray) -> Unit = if (adapted) {
+            { channel, command, payload -> main.post { handleZeehoInput(channel, command, payload) } }
+        } else { _, _, _ -> }
+        val rawHook: (String, Int, ByteArray) -> Unit = if (adapted) {
+            { channel, command, payload -> main.post { handleRawFrame(channel, command, payload) } }
+        } else { _, _, _ -> }
+        val countedHook: (String, Int, ByteArray) -> Unit = if (adapted) {
+            { channel, command, payload -> ZeehoKeyCapture.censusFrame(channel, command, payload) }
+        } else { _, _, _ -> }
         var failed: String? = null
         session = InstrumentOutput(
             this, target, profile, if (testPattern) null else preview,
@@ -222,8 +439,16 @@ class ProjectionService : Service() {
                     if (output === session) stopOutput(failed ?: "仪表投屏会话已结束")
                 }
             },
+            // 以下都是适配版仪表（AE4i）专用的旁路：其它输出保持原版，回调为空实现。
+            onInput = inputHook,
+            onRawFrame = rawHook,
+            onCounted = countedHook,
+            videoTarget = if (adapted && settings.zeehoDirect)
+                ({ surface -> source?.attachInstrumentSurface(surface) }) else null,
+            grantedFps = if (adapted) ({ source?.link?.canvasFps() ?: -1 }) else null,
         )
         output = session
+        if (adapted && settings.keepAudioOnPhone) AudioKeeper.start(this) { message -> record(message) }
         if (!testPattern) source?.enableInstrument(true)
         mutableState.update { it.copy(
             outputRunning = true,
@@ -242,6 +467,7 @@ class ProjectionService : Service() {
         val session = output ?: return
         output = null
         session.stop()
+        AudioKeeper.stop()
         source?.enableInstrument(false)
         mutableState.update { it.copy(outputRunning = false, testPattern = false, output = message) }
         releaseForegroundIfIdle()
@@ -269,10 +495,214 @@ class ProjectionService : Service() {
         return session.link.touch(action, (x * width).toInt(), (y * height).toInt())
     }
 
-    internal fun record(message: String) {
+    private var lastInputCode = -1
+    private var lastInputAt = 0L
+
+    internal fun armCapture(key: String) {
+        rawFrameLogged = false
+        ZeehoKeyCapture.arm(key)
+        // 媒体键不会经过窗口与无障碍，采集期间必须一直有活跃的媒体会话才可能被看到。
+        MediaKeys.start(this)
+        main.post {
+            record("按键采集已就绪：$key，现在按车上对应的键（媒体键通道已自动开启）")
+        }
+    }
+
+    internal fun stopCapture() {
+        ZeehoKeyCapture.disarm()
+        MediaKeys.stop()
+        main.post { record("按键采集已停止，媒体键通道已释放") }
+    }
+
+    /**
+     * Handle hardware keys arriving through Android (the AE4i joystick reports
+     * supportHID=true / supportScreenTouch=false). While capturing, every key is recorded and
+     * consumed so pressing BACK cannot leave the page or stop mirroring. Outside capture, only
+     * explicitly bound controller keys are mapped to CarLife taps.
+     */
+    internal fun onSystemKey(event: KeyEvent, viaAccessibility: Boolean = false): Boolean {
+        // 原版流程不接管任何按键；只有适配版仪表才做采集与映射。
+        if (state.value.model != InstrumentModel.ZEEHO_AE4I) return false
+        // Count first: this is the only way to tell "keys never arrive" from "keys arrived unarmed".
+        ZeehoKeyCapture.noteKey(event, viaAccessibility)
+        if (ZeehoKeyCapture.recordSystemKey(event)) {
+            record("系统按键：keycode=${event.keyCode} ${KeyEvent.keyCodeToString(event.keyCode)} " +
+                "action=${event.action} source=0x${Integer.toHexString(event.source)} " +
+                "device=${event.device?.name.orEmpty()}")
+            return true
+        }
+        if (!state.value.outputRunning) return false
+        val controller = (event.source and (InputDevice.SOURCE_DPAD or InputDevice.SOURCE_GAMEPAD or
+            InputDevice.SOURCE_JOYSTICK)) != 0
+        val action = ZeehoInputBridge.load(this)[event.keyCode] ?: return false
+        if (!controller && event.keyCode != KeyEvent.KEYCODE_BACK) return false
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            record("极核系统按键 keycode=${event.keyCode} → ${ZeehoInputBridge.actionName(action)}")
+            injectZeehoAction(action)
+        }
+        return true
+    }
+
+    /** Joystick/hat direction arrives as a MotionEvent, not a KeyEvent. */
+    internal fun onSystemMotion(event: MotionEvent): Boolean {
+        if (state.value.model != InstrumentModel.ZEEHO_AE4I) return false
+        if (ZeehoKeyCapture.recordMotion(event)) {
+            record("摇杆 MotionEvent：action=${event.actionMasked} device=${event.device?.name.orEmpty()}")
+            return false
+        }
+        return false
+    }
+
+    /** Whether the opt-in global key listener is enabled in system settings. */
+    internal fun accessibilityCaptureEnabled(): Boolean {
+        val enabled = android.provider.Settings.Secure.getString(
+            contentResolver, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ) ?: return false
+        val expected = android.content.ComponentName(this, ZeehoKeyAccessibilityService::class.java)
+        return enabled.split(':').any {
+            it.equals(expected.flattenToString(), true) ||
+                it.equals(expected.flattenToShortString(), true) ||
+                it.endsWith("/.ZeehoKeyAccessibilityService")
+        }
+    }
+
+    internal fun clearCapture() {
+        ZeehoKeyCapture.clear()
+        main.post { record("按键采集数据已清空") }
+    }
+
+    internal fun captureText(): String = ZeehoKeyCapture.exportText(
+        "${android.os.Build.MODEL} · Android ${android.os.Build.VERSION.RELEASE} · CarWithin ${hostLabel()}",
+        accessibility = accessibilityCaptureEnabled(),
+        inputDevices = InputInventory.describe(),
+        rawFrames = rawFrameSeen,
+        bluetooth = runCatching { BluetoothHid.describe(this) }.getOrDefault(""),
+        hidCaps = runCatching { HidCapabilities.describe() }.getOrDefault(""),
+    )
+
+    private var rawFrameSeen = 0L
+    private var rawFrameLogged = false
+
+    internal fun rawFrameCount(): Long = rawFrameSeen
+
+    /** True once CarLife has delivered a decodable keyframe. */
+    internal fun carLifeReady(): Boolean = source?.hasPicture == true
+
+    /** Installed version, read from the package so it can never drift from the build file. */
+    internal fun appVersion(): String = runCatching {
+        packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull() ?: "unknown"
+
+    /** Every inbound instrument frame, verbatim. This is the key-capture source of truth. */
+    private fun handleRawFrame(channel: String, command: Int, payload: ByteArray) {
+        rawFrameSeen++
+        if (ZeehoKeyCapture.record(channel, command, payload) && !rawFrameLogged) {
+            // One confirmation per capture session; per-frame logging would flood the export.
+            rawFrameLogged = true
+            record("原始帧钩子：采集期间已收到第 $rawFrameSeen 帧入站（总计 $rawFrameSeen）")
+        }
+    }
+
+    private fun handleZeehoInput(channel: String, command: Int, payload: ByteArray) {
+        // While capturing, suppress touch injection so pressing keys cannot drive the phone UI.
+        if (ZeehoKeyCapture.state.value.active) return
+        val code = ZeehoInputBridge.code(payload)
+        if (code < 0) return
+        val now = SystemClock.elapsedRealtime()
+        if (code == lastInputCode && now - lastInputAt < 180) return
+        lastInputCode = code
+        lastInputAt = now
+        val action = ZeehoInputBridge.load(this)[code] ?: run {
+            record("极核按键码 $code（$channel 0x${Integer.toHexString(command)}）未映射，可在设置中绑定")
+            return
+        }
+        val edge = ZeehoInputBridge.edge(payload)
+        if (edge == 0) return
+        record("极核按键 $code → ${ZeehoInputBridge.actionName(action)}")
+        injectZeehoAction(action)
+    }
+
+    /** Synthesise a CarLife touch gesture. The instrument never receives a control command. */
+    private fun injectZeehoAction(action: Int) {
+        val link = source?.link ?: run {
+            record("CarLife 未连接，按键映射仅记录不执行")
+            return
+        }
+        // 坐标按实际协商画布等比缩放，2048×968 与 848×480 都能落在正确位置。
+        val cw = link.canvasWidth.takeIf { it > 0 } ?: InstrumentOutput.WIDTH
+        val ch = link.canvasHeight.takeIf { it > 0 } ?: InstrumentOutput.HEIGHT
+        fun tap(x: Int, y: Int) {
+            val px = (x.toFloat() / InstrumentOutput.WIDTH * cw).toInt()
+            val py = (y.toFloat() / InstrumentOutput.HEIGHT * ch).toInt()
+            link.touch(android.view.MotionEvent.ACTION_DOWN, px, py)
+            link.touch(android.view.MotionEvent.ACTION_UP, px, py)
+        }
+        when (action) {
+            ZeehoInputBridge.UP -> { tap(300, 120); tap(300, 320) }
+            ZeehoInputBridge.DOWN -> { tap(300, 360); tap(300, 160) }
+            ZeehoInputBridge.LEFT -> tap(80, 240)
+            ZeehoInputBridge.RIGHT -> tap(520, 240)
+            ZeehoInputBridge.CONFIRM -> tap(424, 240)
+            ZeehoInputBridge.BACK -> tap(40, 440)
+        }
+    }
+
+    private val logClock = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US)
+
+    private var lastLogMessage = ""
+    private var lastLogStamp = ""
+    private var lastLogRepeats = 1
+
+    @Synchronized internal fun record(message: String) {
         if (message.isBlank()) return
         android.util.Log.i("CarWithin", message)
-        mutableState.update { it.copy(logs = (listOf(message) + it.logs).take(30)) }
+        val stamp = logClock.format(java.util.Date())
+        // Consecutive identical messages (repeated exception dumps, per-frame stats) collapse into
+        // one line with a counter: the exported log has to stay small enough to paste in one go.
+        if (message == lastLogMessage) {
+            lastLogRepeats++
+            val collapsed = "$lastLogStamp $lastLogMessage （同上，累计 ×$lastLogRepeats）"
+            mutableState.update { it.copy(logs = (listOf(collapsed) + it.logs.drop(1)).take(LOG_LIMIT)) }
+            return
+        }
+        lastLogMessage = message
+        lastLogStamp = stamp
+        lastLogRepeats = 1
+        // Multi-line messages (stack traces, media config) get one stamp per line, but each line is
+        // clipped so a single giant line cannot eat the whole export budget.
+        val stamped = message.lineSequence()
+            .map { "$stamp ${if (it.length > LOG_LINE_MAX) it.take(LOG_LINE_MAX) + "…" else it}" }
+            .joinToString("\n")
+        mutableState.update { it.copy(logs = (listOf(stamped) + it.logs).take(LOG_LIMIT)) }
+    }
+
+    /**
+     * Copy-to-clipboard export. Chat messages cap out around 10k characters, so the newest lines
+     * win a fixed budget instead of dumping the whole buffer.
+     */
+    internal fun exportLogs(): String {
+        val all = state.value.logs
+        val picked = ArrayList<String>(all.size)
+        var used = 0
+        for (line in all) {
+            if (used + line.length + 1 > LOG_EXPORT_MAX) break
+            picked.add(line)
+            used += line.length + 1
+        }
+        val header = "CarWithin ${appVersion()} 连接日志（缓冲 ${all.size} 条，本次导出 ${picked.size} 条）\n"
+        return header + picked.asReversed().joinToString("\n")
+    }
+
+    internal fun hostLabel(): String = when (carLifeProfile) {
+        CarLifeProfile.XIAOMI -> "小米 CarWith"
+        CarLifeProfile.OPPO -> "OPPO Car+"
+        CarLifeProfile.GENERIC -> "通用 CarLife"
+    }
+
+    private fun profileLabel(profile: CarLifeProfile): String = when (profile) {
+        CarLifeProfile.XIAOMI -> "小米 CarWith 4.1"
+        CarLifeProfile.OPPO -> "OPPO Car+ 兼容"
+        CarLifeProfile.GENERIC -> "通用兼容"
     }
 
     private fun keepRunning() {
@@ -290,17 +720,72 @@ class ProjectionService : Service() {
             .build()
         startForeground(1, notification)
         foreground = true
+        setTileActive(true)
+        watchThermal()
+    }
+
+    private var thermalTick: Runnable? = null
+    private var lastThermalStatus = Int.MIN_VALUE
+
+    /**
+     * The first projection after a cold start often runs at 40–50 fps and drops to ~15 after a
+     * reconnect. Sustained hardware encoding is the usual suspect, so surface the system thermal
+     * state in the log: if it climbs to MODERATE/SEVERE at the same time the frame rate falls,
+     * the decoder/encoder is being clock-limited rather than the link stalling.
+     */
+    private fun watchThermal() {
+        if (thermalTick != null) return
+        val tick = object : Runnable {
+            override fun run() {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val power = getSystemService(PowerManager::class.java)
+                    val status = runCatching { power?.currentThermalStatus ?: -1 }.getOrDefault(-1)
+                    if (status != lastThermalStatus) {
+                        lastThermalStatus = status
+                        record("系统温控：${thermalLabel(status)}" +
+                            if (status >= PowerManager.THERMAL_STATUS_MODERATE)
+                                "（持续编码可能被降频，帧率会明显下降）" else "")
+                    }
+                }
+                main.postDelayed(this, 15_000)
+            }
+        }
+        thermalTick = tick
+        main.postDelayed(tick, 5_000)
+    }
+
+    private fun thermalLabel(status: Int): String = when (status) {
+        PowerManager.THERMAL_STATUS_NONE -> "正常"
+        PowerManager.THERMAL_STATUS_LIGHT -> "轻度"
+        PowerManager.THERMAL_STATUS_MODERATE -> "中度限频"
+        PowerManager.THERMAL_STATUS_SEVERE -> "重度限频"
+        PowerManager.THERMAL_STATUS_CRITICAL -> "临界"
+        PowerManager.THERMAL_STATUS_EMERGENCY -> "紧急"
+        PowerManager.THERMAL_STATUS_SHUTDOWN -> "即将关机"
+        else -> "未知($status)"
+    }
+
+    private fun setTileActive(active: Boolean) {
+        if (settings.getBoolean(KEY_TILE_ACTIVE, false) == active) return
+        settings.edit().putBoolean(KEY_TILE_ACTIVE, active).apply()
+        ProjectionTileService.requestUpdate(this)
     }
 
     private fun releaseForegroundIfIdle() {
-        if (source == null && output == null && foreground) {
-            foreground = false
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        if (source == null && output == null) {
+            setTileActive(false)
+            if (foreground) {
+                foreground = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
+        setTileActive(false)
+        AudioKeeper.stop()
         output?.stop()
         output = null
         val session = source
@@ -313,8 +798,8 @@ class ProjectionService : Service() {
         super.onDestroy()
     }
 
-    private inner class CarLifeSession(fps: Int) : CarLifeLink.Callback, H264Decoder.Listener {
-        val link = CarLifeLink(this, InstrumentOutput.WIDTH, InstrumentOutput.HEIGHT, fps)
+    private inner class CarLifeSession(fps: Int, profile: CarLifeProfile, canvasW: Int, canvasH: Int) : CarLifeLink.Callback, H264Decoder.Listener {
+        val link = CarLifeLink(this, profile, canvasW, canvasH, fps)
         private val surfaceDecoder = SurfaceAvcDecoder(main)
         private var instrumentDecoder: H264Decoder? = null
         private var instrumentWaitingForKey = false
@@ -324,8 +809,8 @@ class ProjectionService : Service() {
         private var lastReceived = 0L
         private var lastRendered = 0L
         private var lastRequested = 0L
-        private var width = InstrumentOutput.WIDTH
-        private var height = InstrumentOutput.HEIGHT
+        private var width = canvasW
+        private var height = canvasH
         private var lastPts = 0L
         private var lastReport = 0L
         private var closed = false
@@ -390,8 +875,53 @@ class ProjectionService : Service() {
             if (!link.isClosed) link.requestKeyframe()
         }
 
+        @Volatile private var instrumentEnabled = false
+        private var instrumentSurface: Surface? = null
+        private var instrumentSurfaceDecoder: SurfaceAvcDecoder? = null
+        private var instrumentDropped = 0L
+
+        /**
+         * 直出模式：仪表会话把自己的编码器 Surface 交过来，CarLife 的 H.264 直接硬解到这块
+         * Surface，再由 GL 采样进编码器。省掉「YUV→int[]→Bitmap→Canvas→纹理」四步 CPU 拷贝，
+         * 1024×484 每帧约省 15–25 ms，这是之前只有 15–25 FPS 的根因。
+         * 传 null 表示回退位图模式（直出初始化失败或会话结束）。
+         */
+        @Synchronized
+        fun attachInstrumentSurface(surface: Surface?) {
+            if (closed || instrumentSurface === surface) return
+            instrumentSurface = surface
+            instrumentSurfaceDecoder?.attach(null)
+            instrumentSurfaceDecoder = null
+            instrumentDropped = 0
+            preview.clear()
+            if (surface != null) {
+                instrumentEnabled = true
+                instrumentDecoder?.release()
+                instrumentDecoder = null
+                val direct = SurfaceAvcDecoder(main)
+                direct.attach(surface)
+                instrumentSurfaceDecoder = direct
+                receiver.execute { requestFrame() }
+                dispatch { record("仪表直出通道已挂载（硬件解码 → 编码器），已请求关键帧") }
+            } else if (instrumentEnabled && instrumentDecoder == null) {
+                // 直出初始化失败：回退位图模式。投屏已停止时不再重建解码器。
+                instrumentDecoder = H264Decoder(this)
+                instrumentWaitingForKey = true
+                receiver.execute { requestFrame() }
+            }
+        }
+
+        private fun requestFrameSoon() {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastRequested < 1500) return
+            lastRequested = now
+            receiver.execute { requestFrame() }
+        }
+
         @Synchronized
         fun enableInstrument(enabled: Boolean) {
+            instrumentEnabled = enabled
+            if (instrumentSurfaceDecoder != null) return
             instrumentDecoder?.release()
             instrumentDecoder = if (enabled) H264Decoder(this) else null
             instrumentWaitingForKey = enabled
@@ -400,6 +930,18 @@ class ProjectionService : Service() {
         }
 
         private fun feedInstrument(bytes: ByteArray, key: Boolean) {
+            val direct = instrumentSurfaceDecoder
+            if (direct != null) {
+                if (direct.needsKeyFrame && !key) return
+                val serial = sps
+                val picture = pps
+                direct.feed(bytes, key, serial, picture, lastPts, width, height)
+                if (direct.dropped > instrumentDropped) {
+                    instrumentDropped = direct.dropped
+                    requestFrameSoon()
+                }
+                return
+            }
             val decoder = instrumentDecoder ?: return
             var frame = bytes
             if (instrumentWaitingForKey) {
@@ -450,6 +992,8 @@ class ProjectionService : Service() {
             closed = true
             link.stop()
             surfaceDecoder.closeCodec()
+            instrumentSurfaceDecoder?.attach(null)
+            instrumentSurfaceDecoder = null
             instrumentDecoder?.release()
             instrumentDecoder = null
             preview.clear()
@@ -459,5 +1003,16 @@ class ProjectionService : Service() {
     companion object {
         private const val CHANNEL = "projection"
         private const val STOP = "com.example.carwithin.STOP_PROJECTION"
+        internal const val ACTION_TOGGLE = "com.example.carwithin.TOGGLE_PROJECTION"
+        internal const val KEY_TILE_ACTIVE = "tile_active"
+
+        /** Log buffer stays small: a chat message can only carry ~10k characters. */
+        private const val LOG_LIMIT = 80
+        private const val LOG_LINE_MAX = 180
+        private const val LOG_EXPORT_MAX = 9_000
+
+        /** Accessibility key capture needs the live service to reuse mapping and touch injection. */
+        @Volatile internal var instance: ProjectionService? = null
+            private set
     }
 }

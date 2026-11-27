@@ -6,18 +6,21 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.view.Surface
 
 internal enum class InstrumentModel(val title: String, val profile: StreamProfile) {
     NINEBOT_FIVE("九号 5 寸", StreamProfile.defaults()),
     NINEBOT_SEVEN("九号 7 寸（实验）", StreamProfile.sevenInch()),
     TAILING("台铃 4.3 寸", StreamProfile.tailing43()),
     ZEEHO("极核 6.2 寸", StreamProfile.zeeho62()),
+    ZEEHO_AE4I("极核 AE4i Pro+ 6.2 寸", StreamProfile.zeehoAE4i()),
     NINEBOT_JPEG("九号 4.3 寸（实验）", StreamProfile.jpeg43());
 
     fun matches(name: String?) = when (this) {
         NINEBOT_SEVEN -> name?.matches(Regex("DIRECT-[A-Za-z0-9]{8}")) == true
         TAILING -> DeviceCatalog.tailingCandidate(name)
         ZEEHO -> DeviceCatalog.zeehoCandidate(name)
+        ZEEHO_AE4I -> DeviceCatalog.ae4iCandidate(name)
         else -> DeviceCatalog.ninebotCandidate(name)
     }
 }
@@ -48,11 +51,20 @@ internal class VideoPreview {
         serial++
     }
 
-    fun source(profile: StreamProfile): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
+    /** [videoTarget] lets the sender hand a decoder Surface straight to the encoder (GPU 直出). */
+    fun source(
+        profile: StreamProfile,
+        videoTarget: ((Surface?) -> Unit)? = null,
+        grantedFps: (() -> Int)? = null,
+    ): MirrorSession.FrameSource = object : MirrorSession.FrameSource {
         private var drawn = -1L
         private var fresh = false
         private var updates = 0L
         private val area = RectF()
+
+        override fun videoPush() = videoTarget != null
+        override fun sourceFps() = grantedFps?.invoke() ?: -1
+        override fun attachVideoSurface(surface: Surface?) { videoTarget?.invoke(surface) }
 
         override fun draw(canvas: Canvas, paint: Paint, frame: Int): Boolean = synchronized(this@VideoPreview) {
             val picture = bitmap ?: return@synchronized false
@@ -85,8 +97,15 @@ internal class InstrumentOutput(
     onStatus: (String) -> Unit,
     onLog: (String) -> Unit,
     onFinished: () -> Unit,
+    onInput: (String, Int, ByteArray) -> Unit = { _, _, _ -> },
+    onRawFrame: (String, Int, ByteArray) -> Unit = { _, _, _ -> },
+    onCounted: (String, Int, ByteArray) -> Unit = { _, _, _ -> },
+    /** 直出通道：把编码器 Surface 交回 CarLife 解码器；null 表示回退位图。 */
+    private val videoTarget: ((Surface?) -> Unit)? = null,
+    /** 手机端 CarLife 实际协商到的画布帧率，用来避免仪表端空转重复帧。 */
+    private val grantedFps: (() -> Int)? = null,
 ) {
-    private val session = MirrorSession(context, route, null, false, profile, preview?.source(profile), object : MirrorSession.Listener {
+    private val session = MirrorSession(context, route, null, false, profile, preview?.source(profile, videoTarget, grantedFps), object : MirrorSession.Listener {
         override fun log(message: String) {
             if (!message.startsWith("FPS：") && !message.startsWith("手机耗时") &&
                 !message.startsWith("新来源帧") && !message.startsWith("封包/发送") &&
@@ -95,6 +114,9 @@ internal class InstrumentOutput(
         }
         override fun stats(message: String) = onStatus(message)
         override fun finished() = onFinished()
+        override fun input(channel: String, command: Int, payload: ByteArray) = onInput(channel, command, payload)
+        override fun rawFrame(channel: String, command: Int, payload: ByteArray) = onRawFrame(channel, command, payload)
+        override fun counted(channel: String, command: Int, payload: ByteArray) = onCounted(channel, command, payload)
     })
 
     fun run() = session.run()

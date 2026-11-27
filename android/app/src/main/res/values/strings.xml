@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">CarWithin</string>
+    <string name="zeeho_accessibility_label">CarWithin 按键采集</string>
+    <string name="zeeho_accessibility_description">仅用于极核 AE4i 按键采集：在采集页开启后，记录车把摇杆/按键的 Android KeyEvent，便于映射。不读取屏幕内容。</string>
 </resources>

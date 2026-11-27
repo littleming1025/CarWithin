@@ -21,3 +21,6 @@ local.properties
 *.jks
 *.keystore
 /keystore.properties
+
+# 本地构建产物（安装包走 Releases，不进仓库）
+/*.apk

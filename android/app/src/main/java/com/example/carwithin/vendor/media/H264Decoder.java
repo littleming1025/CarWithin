@@ -44,6 +44,7 @@ public final class H264Decoder {
     private byte[] pps;
 
     private int[] argb;
+    private byte[] yBuf,uBuf,vBuf;
     private Bitmap bitmap;
     private long frameIndex;
     private int lastLuma = -1;
@@ -222,15 +223,18 @@ public final class H264Decoder {
             Image.Plane yp = planes[0];
             Image.Plane up = planes[1];
             Image.Plane vp = planes[2];
-            ByteBuffer yb = yp.getBuffer();
-            ByteBuffer ub = up.getBuffer();
-            ByteBuffer vb = vp.getBuffer();
             int yRowStride = yp.getRowStride();
             int yPixStride = yp.getPixelStride();
             int uRowStride = up.getRowStride();
             int uPixStride = up.getPixelStride();
             int vRowStride = vp.getRowStride();
             int vPixStride = vp.getPixelStride();
+            // Bulk-copy each plane once, then index plain arrays. Reading three ByteBuffers per
+            // pixel cost 15–25 ms/frame at 1024×484 and capped the instrument at ~20 FPS.
+            yBuf = copyPlane(yp, yBuf);
+            uBuf = copyPlane(up, uBuf);
+            vBuf = copyPlane(vp, vBuf);
+            byte[] yPlane = yBuf, uPlane = uBuf, vPlane = vBuf;
 
             long sumY = 0;
             int idx = 0;
@@ -241,9 +245,9 @@ public final class H264Decoder {
                 int vBase = (sourceY >> 1) * vRowStride;
                 for (int x = 0; x < w; x++) {
                     int sourceX = crop.left + x;
-                    int Y = yb.get(yBase + sourceX * yPixStride) & 0xFF;
-                    int U = ub.get(uBase + (sourceX >> 1) * uPixStride) & 0xFF;
-                    int V = vb.get(vBase + (sourceX >> 1) * vPixStride) & 0xFF;
+                    int Y = yPlane[yBase + sourceX * yPixStride] & 0xFF;
+                    int U = uPlane[uBase + (sourceX >> 1) * uPixStride] & 0xFF;
+                    int V = vPlane[vBase + (sourceX >> 1) * vPixStride] & 0xFF;
                     sumY += Y;
                     argb[idx++] = yuv2rgb(Y, U, V);
                 }
@@ -254,6 +258,16 @@ public final class H264Decoder {
         } finally {
             image.close();
         }
+    }
+
+    /** Copies a whole plane into a reusable array (bulk memcpy instead of per-pixel reads). */
+    private static byte[] copyPlane(Image.Plane plane, byte[] reuse) {
+        ByteBuffer buffer = plane.getBuffer();
+        buffer.position(0);
+        int length = buffer.remaining();
+        byte[] out = reuse != null && reuse.length >= length ? reuse : new byte[length];
+        buffer.get(out, 0, length);
+        return out;
     }
 
     private void ensureBitmap(int w, int h) {

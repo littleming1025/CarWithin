@@ -50,6 +50,29 @@ public class ProfileTest {
     }
     @Test(expected=IllegalArgumentException.class) public void oddSizeRejected(){new StreamProfile(849,480,20,1500000,0,StreamProfile.Scale.FIT);}
     @Test(expected=IllegalArgumentException.class) public void excessivePixelsRejected(){new StreamProfile(1920,1920,20,1500000,0,StreamProfile.Scale.FIT);}
+    @Test public void ae4iProfileUsesFullPanelSizeAndHighLevel() {
+        StreamProfile ae4i=StreamProfile.zeehoAE4i();
+        assertEquals(2048,ae4i.width());assertEquals(968,ae4i.height());
+        assertEquals(StreamProfile.Transport.ZEEHO_AE4I,ae4i.transport());
+        assertTrue(ae4i.zeeho());assertEquals(40,ae4i.avcLevel());
+        assertEquals(42,ae4i.withVideo(45,18000000,
+                com.example.carwithin.vendor.media.AvcProfile.MAIN,true).avcLevel());
+        assertEquals(15_000_000,StreamProfile.automaticBitrate(25));
+        assertEquals(24_000_000,StreamProfile.automaticBitrate(60));
+        assertEquals(ae4i,StreamProfile.decode(ae4i.encode()));
+    }
+    @Test public void ae4iAcceptsLegacySixInchReportedSize() {
+        StreamProfile ae4i=StreamProfile.zeehoAE4i()
+                .withVideo(30,12000000,com.example.carwithin.vendor.media.AvcProfile.BASELINE,false);
+        assertEquals(2048,ae4i.width());
+        assertTrue(DeviceCatalog.ae4iCandidate("CFDL29-F200"));
+        assertTrue(DeviceCatalog.ae4iCandidate("ZEEHO-A1B2C3"));
+        assertFalse(DeviceCatalog.ae4iCandidate("TL-DASH-A1B2C3"));
+    }
+    @Test(expected=IllegalArgumentException.class) public void ae4iRejectsPortrait() {
+        new StreamProfile(968,2048,30,12000000,0,StreamProfile.Scale.FIT,
+                StreamProfile.Codec.H264,80,StreamProfile.Transport.ZEEHO_AE4I);
+    }
     @Test public void candidateHintDoesNotImplyIdentityOrResolution() {
         assertTrue(DeviceCatalog.ninebotCandidate("DIRECT-9c4hTest"));
         assertTrue(DeviceCatalog.ninebotCandidate("DIRECT-9c4hOther"));

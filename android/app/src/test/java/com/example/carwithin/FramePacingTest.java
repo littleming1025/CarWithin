@@ -19,20 +19,28 @@ public class FramePacingTest {
         assertEquals(1280,FramePacing.captureEdge(new StreamProfile(848,480,30,1500000,0,StreamProfile.Scale.CROP)));
     }
     @Test(expected=IllegalArgumentException.class) public void invalidFpsRejected() {FramePacing.intervalMs(0);}
-    @Test public void lateFreshFrameIsNotHeldBehindAnUnnecessaryDuplicate() {
-        // Last submit 100ms, next slot 150ms, new video picture arrives at 158ms.
-        assertFalse(FramePacing.shouldSubmit(150,150,100,false,20));
-        assertTrue(FramePacing.shouldSubmit(158,150,100,true,20));
+    @Test public void lateFreshFrameIsSentImmediately() {
+        // Slot at 150ms, the decoder delivers the picture at 158ms: do not wait for 200ms.
+        assertFalse(FramePacing.shouldSubmit(149,150,120,true,20));
+        assertTrue(FramePacing.shouldSubmit(158,150,120,true,20));
     }
     @Test public void freshFramesStillRespectConfiguredMaximumRate() {
         assertFalse(FramePacing.shouldSubmit(132,133,100,true,30));
         assertTrue(FramePacing.shouldSubmit(133,133,100,true,30));
     }
-    @Test public void staticAndPausedPicturesStillGetPeriodicFrames() {
-        assertFalse(FramePacing.shouldSubmit(199,150,100,false,20));
-        assertTrue(FramePacing.shouldSubmit(200,150,100,false,20));
-        assertFalse(FramePacing.shouldSubmit(499,300,100,false,5));
-        assertTrue(FramePacing.shouldSubmit(500,300,100,false,5));
+    @Test public void idleSourceKeepsOriginalCadenceUnlessAdapted() {
+        // Every preset except the adapted AE4i output keeps the original 2x repeat rule.
+        assertFalse(FramePacing.shouldSubmit(140,130,100,false,20));
+        assertTrue(FramePacing.shouldSubmit(200,130,100,false,20));
+        // The adapted output fills every slot, so a still screen is not silently halved to 15 FPS.
+        assertFalse(FramePacing.shouldSubmit(140,130,100,false,20,true));
+        assertTrue(FramePacing.shouldSubmit(150,130,100,false,20,true));
+        assertFalse(FramePacing.shouldSubmit(210,230,200,false,60,true));
+        assertTrue(FramePacing.shouldSubmit(230,230,200,false,60,true));
+    }
+    @Test public void highFrameRatesAreSupported() {
+        assertEquals(22,FramePacing.intervalMs(45));
+        assertEquals(17,FramePacing.intervalMs(60));
     }
     @Test public void schedulerJitterDoesNotAccumulateIntoLostFrames() {
         long due=0;
