@@ -11,6 +11,9 @@ import javax.net.ssl.HttpsURLConnection
 
 internal object AndroidUpdates {
     const val REPO = "https://github.com/xmz28/CarWithin"
+
+    /** 本适配 fork 的地址，只用于「关于」与「项目与支持」里的入口，不参与更新检查。 */
+    const val FORK = "https://github.com/littleming1025/CarWithin"
     private const val API = "https://api.github.com/repos/xmz28/CarWithin/releases"
     private const val MANIFEST = "update.json"
     private const val DAY = 24 * 60 * 60 * 1000L

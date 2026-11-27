@@ -8,6 +8,8 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 从 [GitHub Releases](https://github.com/xmz28/CarWithin/releases) 下载带有 Android APK 附件的版本，在手机上打开 APK 并按系统提示安装。最低安装目标为 Android 8.0（API 26）。同机 CarLife 还需要手机自带兼容的车联组件，首版以 OPPO Car+ 为测试环境。其他手机、系统版本和 Car+ 版本需要独立验证。
 
+本适配 fork 的构建产物版本是 `1.0.0-xiaomi20`（versionCode 20），安装包统一叫 `CarWithin-xiaomi.apk`，`./gradlew assembleDebug` 即可复现。
+
 ## 开始使用
 
 1. 打开手机 Wi-Fi，让仪表进入其投屏或导航互联模式。
@@ -19,7 +21,16 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 ## 两个独立开关：本机互联 / 仪表输出
 
-本仓库是上游 [xmz28/CarWithin](https://github.com/xmz28/CarWithin) 的 fork。相对上游的全部适配都被收进两个互不依赖的开关里：
+本仓库是上游 [xmz28/CarWithin](https://github.com/xmz28/CarWithin) 的 fork。相对上游的全部适配都被收进两个互不依赖的开关里。
+
+| 仓库 | 地址 | 说明 |
+| --- | --- | --- |
+| 原作者仓库（上游） | <https://github.com/xmz28/CarWithin> | iOS 主项目与安卓原版发布，本适配取自其 `android-v1.0.0` |
+| 本适配仓库（fork） | <https://github.com/littleming1025/CarWithin> | 小米 CarWith 4.1 + 极核 AE4i Pro+ 适配，分支 `android-xiaomi-zeeho` |
+
+应用内也放了这两个入口：「设置 → 项目与支持」和「关于 → 项目」都能直接打开。
+
+两个开关的取值如下：
 
 | 开关 | 位置 | 默认 | 决定什么 |
 | --- | --- | --- | --- |

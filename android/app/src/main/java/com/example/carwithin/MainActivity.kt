@@ -68,7 +68,6 @@ import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DateRange
-import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
@@ -433,29 +432,30 @@ class MainActivity : ComponentActivity() {
                                 }
                                 if (state.model == InstrumentModel.ZEEHO_AE4I) {
                                     Group("极核 AE4i Pro+ 输出") {
-                                    Setting(Icons.Outlined.Settings, Indigo, "CarLife 画布跟随仪表",
-                                        if (state.carlifeNativeCanvas) "同比例（消除黑边）" else "标准 848×480",
-                                        enabled = idle, trailing = {
-                                            Switch(checked = state.carlifeNativeCanvas, onCheckedChange = {
-                                                service?.selectCarlifeNativeCanvas(it)
+                                        Setting(Icons.Outlined.Settings, Indigo, "CarLife 画布跟随仪表",
+                                            if (state.carlifeNativeCanvas) "同比例（消除黑边）" else "标准 848×480",
+                                            enabled = idle, trailing = {
+                                                Switch(checked = state.carlifeNativeCanvas, onCheckedChange = {
+                                                    service?.selectCarlifeNativeCanvas(it)
+                                                })
                                             })
-                                        })
-                                    Text("开启后向 CarWith 申请仪表同比例画布（AE4i 为 1024×484，放大 2 倍到 2048×968 正好无黑边，负载仅 1/4）。若帧率仍低，再开下面的原生全尺寸档尝试。",
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Setting(Icons.Outlined.Settings, Indigo, "原生全尺寸画布",
-                                        if (state.carlifeFullNative) "2048×968（高负载）" else "同比例减半（推荐）",
-                                        enabled = idle && state.carlifeNativeCanvas, trailing = {
-                                            Switch(checked = state.carlifeFullNative, onCheckedChange = {
-                                                service?.selectCarlifeFullNative(it)
+                                        Text("开启后向 CarWith 申请仪表同比例画布（AE4i 为 1024×484，放大 2 倍到 2048×968 正好无黑边，负载仅 1/4）。若帧率仍低，再开下面的原生全尺寸档尝试。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
+                                        Setting(Icons.Outlined.Settings, Indigo, "原生全尺寸画布",
+                                            if (state.carlifeFullNative) "2048×968（高负载）" else "同比例减半（推荐）",
+                                            enabled = idle && state.carlifeNativeCanvas, trailing = {
+                                                Switch(checked = state.carlifeFullNative, onCheckedChange = {
+                                                    service?.selectCarlifeFullNative(it)
+                                                })
                                             })
-                                        })
-                                    Text("仅在“画布跟随仪表”开启时有效。开启后直接申请 2048×968，画面最清晰但 CarWith 渲染负载大，实测可能只有 5–6 帧。",
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-
+                                        Text("仅在“画布跟随仪表”开启时有效。开启后直接申请 2048×968，画面最清晰但 CarWith 渲染负载大，实测可能只有 5–6 帧。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
                                         var rateExpanded by remember { mutableStateOf(false) }
                                         Box {
                                             Setting(ImageVector.vectorResource(R.drawable.ic_frame_speed), Indigo,
@@ -512,6 +512,11 @@ class MainActivity : ComponentActivity() {
                                                     service?.selectZeehoLowLoad(it)
                                                 })
                                             })
+                                        Text("低负载档让媒体协商和 H.264 编码都用 1024×484（与仪表 2048×968 同比例，放大 2 倍正好满屏）。像素量只有 1/4，帧率明显更高；关闭则回到 2048×968 原生分辨率。",
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
                                         Setting(Icons.Outlined.Settings, Indigo, "GPU 直出通道",
                                             if (state.zeehoDirect) "已开启（硬件解码直通编码器）" else "已关闭（位图中转）",
                                             enabled = !state.outputRunning && !state.carLifeRunning, trailing = {
@@ -523,12 +528,8 @@ class MainActivity : ComponentActivity() {
                                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Rule()
-                                        Text("低负载档让媒体协商和 H.264 编码都用 1024×484（与仪表 2048×968 同比例，放大 2 倍正好满屏）。像素量只有 1/4，帧率明显更高；关闭则回到 2048×968 原生分辨率。",
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        Rule()
+                                    }
+                                    Group("声音与按键") {
                                         Setting(Icons.Outlined.Settings, Indigo, "声音留在手机",
                                             if (state.keepAudioOnPhone) "已开启（外放与麦克风都留在手机）" else "已关闭（由系统与 CarWith 决定）",
                                             trailing = {
@@ -540,6 +541,7 @@ class MainActivity : ComponentActivity() {
                                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
                                         var audioText by remember { mutableStateOf("") }
                                         Setting(Icons.Outlined.Refresh, Indigo, "音频状态",
                                             if (audioText.isEmpty()) "查看当前声音走哪条路" else "重新读取") {
@@ -550,7 +552,8 @@ class MainActivity : ComponentActivity() {
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
-                                                                                Text("按键映射（实验）：摇杆按键可能以 Android 系统按键到达手机。先在“极核按键采集”里按一遍，导出后把 keycode 发回；映射只在手机端合成 CarLife 触控，不向仪表发指令。",
+                                        Rule()
+                                        Text("按键映射（实验）：摇杆按键可能以 Android 系统按键到达手机。先在“极核按键采集”里按一遍，导出后把 keycode 发回；映射只在手机端合成 CarLife 触控，不向仪表发指令。",
                                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -592,11 +595,13 @@ class MainActivity : ComponentActivity() {
                                         })
                                     })
                                 }
-                                Group("支持") {
-                                    Setting(Icons.Outlined.FavoriteBorder, Red, "关注作者", "抖音", external = true) { open("https://v.douyin.com/x64M2NbYj0A/") }
+                                Group("项目与支持") {
+                                    Setting(Icons.Outlined.Share, Blue, "原作者仓库", "xmz28/CarWithin · 上游", external = true) {
+                                        open(AndroidUpdates.REPO)
+                                    }
                                     Rule()
-                                    Setting(ImageVector.vectorResource(R.drawable.ic_support_coffee), Orange, "请我喝杯咖啡", "支付宝", external = true) {
-                                        open("https://qr.alipay.com/fkx16608y1puemmltuocze0")
+                                    Setting(Icons.Outlined.Share, Indigo, "我的仓库", "littleming1025/CarWithin · 本适配", external = true) {
+                                        open(AndroidUpdates.FORK)
                                     }
                                     Rule()
                                     Setting(Icons.Outlined.Build, Indigo, "诊断与实验") { page = Page.DIAGNOSTICS }
@@ -631,7 +636,13 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                                 Group("项目") {
-                                    Setting(Icons.Outlined.Share, Indigo, "GitHub 项目", external = true) { open(AndroidUpdates.REPO) }
+                                    Setting(Icons.Outlined.Share, Indigo, "原作者仓库", "xmz28/CarWithin · 上游", external = true) {
+                                        open(AndroidUpdates.REPO)
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.Share, Blue, "我的仓库", "littleming1025/CarWithin · 本适配", external = true) {
+                                        open(AndroidUpdates.FORK)
+                                    }
                                     Rule()
                                     Setting(Icons.Outlined.Info, Indigo, "第三方许可") {
                                         val text = listOf("CarNine-NOTICE.txt", "KCP-LICENSE.txt").joinToString("\n\n") { file ->
@@ -646,7 +657,7 @@ class MainActivity : ComponentActivity() {
                                     Rule()
                                     Setting(Icons.Outlined.DateRange, Indigo, "版本记录") { page = Page.HISTORY }
                                 }
-                                Text("Copyright © 2026 xmz28", Modifier.padding(horizontal = 8.dp),
+                                Text("Copyright © 2026 xmz28 · 本适配 fork：littleming1025/CarWithin", Modifier.padding(horizontal = 8.dp),
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Page.HISTORY -> History { release ->
@@ -1132,10 +1143,13 @@ private fun Setting(
         Box(Modifier.size(36.dp).background(tileColor, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
             Icon(icon, contentDescription = null, tint = UiColor.White, modifier = Modifier.size(22.dp))
         }
-        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
-            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
-        if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        // 标签与说明纵向堆叠：说明常常很长（例如握手流程），并排会让标签被挤成一字一行的竖排。
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyMedium,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
+            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (trailing != null) trailing()
         else if (onClick != null && enabled) Icon(
             if (external) ImageVector.vectorResource(R.drawable.ic_external_link)
