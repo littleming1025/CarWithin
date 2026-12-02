@@ -16,6 +16,7 @@ android {
         versionCode = 20
         versionName = "1.0.0-xiaomi20"
 
+
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

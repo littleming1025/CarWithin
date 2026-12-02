@@ -6,3 +6,4 @@
 - [mcarplay](https://github.com/wangxso/mcarplay) 与 [WheelPlay](https://github.com/fython/wheelplay) 的公开协议文档用于核对小米 CarWith 4.1 的入口、统计包、认证顺序和 `DISABLE_RESOLUTION_OPTION` 行为；本适配未复制其源码。
 - [F31C-73BD/CarWithin](https://github.com/F31C-73BD/CarWithin/tree/zeeho-ae4i-2048) 的 `zeeho-ae4i-2048` 分支与上游 issue #68 文档提供了 AE4i Pro+ 2048×968 尺寸规则、码率/帧率策略和输入诊断思路（原适配：飞扬大大、大肥鱼）；这里按 Android 端结构重新实现。
 - AndroidX、Compose 和 Material Icons 由 Gradle 声明并按各自的 Apache-2.0 许可分发。
+- 九号 BLE 广播、车辆配对与导航协议移植自本仓库 iOS 的车辆连接实现和协议测试，参见 [PR #80](https://github.com/xmz28/CarWithin/pull/80)。iOS 版车辆连接实现源自 [NineCast Link for iOS](https://github.com/Margele/NineCast-iOS/tree/c0696d3d1aad2de2d7657a238b5c7fb915f01658)。
