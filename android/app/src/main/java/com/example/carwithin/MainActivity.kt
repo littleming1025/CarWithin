@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.widget.Toast
 import android.content.pm.PackageManager
+import android.content.pm.ActivityInfo
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.os.Build
@@ -93,6 +94,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Slider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlin.math.roundToInt
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -111,6 +117,10 @@ class MainActivity : ComponentActivity() {
     private var resumed by mutableStateOf(false)
     /** Set when the Quick Settings tile asked for a start; consumed once the service is bound. */
     private var pendingAutoStart = false
+    /** 悬浮窗点全屏时置位，由 Compose 侧消费后跳到全屏横屏页。 */
+    private var pendingFullscreen by mutableStateOf(false)
+    /** 刚从悬浮窗授权页跳出去，回来要自动把悬浮窗打开。 */
+    private var overlayPermissionAsked = false
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val service = (binder as ProjectionService.LocalBinder).service
@@ -131,6 +141,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         pendingAutoStart = intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true
+        pendingFullscreen = intent?.getBooleanExtra(EXTRA_FULLSCREEN, false) == true
         bound = bindService(Intent(this, ProjectionService::class.java), connection, Context.BIND_AUTO_CREATE)
         setContent { CarWithinTheme { Interface() } }
     }
@@ -142,6 +153,7 @@ class MainActivity : ComponentActivity() {
             pendingAutoStart = true
             projection?.let { startProjectionChain(it) }
         }
+        if (intent.getBooleanExtra(EXTRA_FULLSCREEN, false)) pendingFullscreen = true
     }
 
     /**
@@ -179,6 +191,31 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        // 刚从「显示在其他应用上层」授权页回来：给了权限就把悬浮窗打开，不用再点一次开关。
+        if (overlayPermissionAsked) {
+            overlayPermissionAsked = false
+            if (android.provider.Settings.canDrawOverlays(this)) projection?.setOverlayEnabled(true)
+        }
+    }
+
+    /**
+     * 悬浮窗要 SYSTEM_ALERT_WINDOW 权限。各家 ROM 的这个页面长得不一样，
+     * 但都是同一个 Settings action，带 package: 的 uri 能直接落到本应用那一项。
+     */
+    private fun requestOverlayPermission() {
+        overlayPermissionAsked = true
+        Toast.makeText(this, "请允许 CarWithin 显示在其他应用上层，返回后自动打开悬浮窗", Toast.LENGTH_LONG).show()
+        val uri = android.net.Uri.parse("package:$packageName")
+        val direct = Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, uri)
+        try {
+            startActivity(direct)
+        } catch (error: Throwable) {
+            try {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } catch (ignored: Throwable) {
+                Toast.makeText(this, "这台设备没有悬浮窗设置页，请到系统设置里手动授权", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     override fun onPause() {
@@ -288,6 +325,29 @@ class MainActivity : ComponentActivity() {
             }
         }
         BackHandler(page != Page.HOME) { back() }
+        // 悬浮窗的「⛶」靠 Intent 跳进来，绑定服务后这里消费掉。
+        LaunchedEffect(pendingFullscreen, service) {
+            if (pendingFullscreen && service != null) {
+                pendingFullscreen = false
+                page = Page.FULLSCREEN
+            }
+        }
+        // 全屏页 = 横屏 + 隐藏系统栏：车机画面是 2.1:1 的长条，竖屏放着太小。
+        LaunchedEffect(page) {
+            val full = page == Page.FULLSCREEN
+            requestedOrientation = if (full) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (full) controller.hide(WindowInsetsCompat.Type.systemBars())
+            else controller.show(WindowInsetsCompat.Type.systemBars())
+            // 从全屏退回来，如果悬浮窗开关还开着就把它浮回去。
+            if (!full) service?.restoreOverlay()
+        }
         if (page == Page.FULLSCREEN && service != null) {
             Box(Modifier.fillMaxSize().background(UiColor(0xFF030819))) {
                 AndroidView(
@@ -415,6 +475,52 @@ class MainActivity : ComponentActivity() {
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
+                                Group("导航方式（CarWith 车机界面）") {
+                                    var naviExpanded by remember { mutableStateOf(false) }
+                                    Box {
+                                        Setting(Icons.Outlined.Settings, Blue, "导航方式",
+                                            "${state.naviMode.title} · ${state.naviMode.summary}") {
+                                            naviExpanded = true
+                                        }
+                                        DropdownMenu(naviExpanded, { naviExpanded = false }) {
+                                            NaviMode.entries.forEach { mode ->
+                                                DropdownMenuItem(text = {
+                                                    Text("${mode.title} · ${mode.summary}")
+                                                }, onClick = {
+                                                    service?.selectNaviMode(mode)
+                                                    naviExpanded = false
+                                                })
+                                            }
+                                        }
+                                    }
+                                    Text("这一项向 CarWith 的 CarLife 引擎声明「车机是两轮车」（NAVI_TYPE=1 / BIKE_NAVI=1），引擎侧会切到 Bike。但仪表上那张导航卡来自百度地图 HiCar 页面，它自己也读路线类型，只改 CarWith 声明还不够。\n配套的 LSPosed 模块（CarWithin 骑行模块）已挂钩百度地图 HiCarRoutePageCommand.c()，把路线类型强制改成 ride（骑行）；LSPosed 日志里能看到「强制返回 3（骑行）」。这样手机地图开始导航后再投屏，CarWith 的骑行路线页就会按骑行算路。\n模块更新后要重启作用域内的应用/服务（百度地图、CarWith 车机端、CarWith 引擎）才会生效；车型在握手时一次性声明，改完也要重开一次投屏。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Group("连上后自动打开地图") {
+                                    var autoMapExpanded by remember { mutableStateOf(false) }
+                                    Box {
+                                        Setting(Icons.Outlined.Search, Blue, "自动打开百度地图",
+                                            "${state.autoMap.title} · ${state.autoMap.summary}") {
+                                            autoMapExpanded = true
+                                        }
+                                        DropdownMenu(autoMapExpanded, { autoMapExpanded = false }) {
+                                            AutoMap.entries.forEach { mode ->
+                                                DropdownMenuItem(text = {
+                                                    Text("${mode.title} · ${mode.summary}")
+                                                }, onClick = {
+                                                    service?.selectAutoMap(mode)
+                                                    autoMapExpanded = false
+                                                })
+                                            }
+                                        }
+                                    }
+                                    Text("确认过的目标状态是：界面保持 CarWith，导航方式切到骑行。\n· 关闭（推荐）：连上后什么都不额外打开，CarWith 桌面和它自己的导航卡保持原样；骑行导航由「导航方式」那一档负责。\n· 手机端打开：只在手机上把百度地图拉到前台；百度/CarWith 会弹「打开手机端会断开车机端」，需要你手动确认，确认后车机端会停止展示。\n之前试过把手机版地图全屏起在车机屏上，结果会把 CarWith 桌面整个盖住且地图被拉伸，所以这一档已移除。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 Group("导航（在手机上打开）") {
                                     Setting(Icons.Outlined.Search, Blue, "高德地图 · 骑行导航",
                                         "在手机上打开骑行路线规划") {
@@ -425,7 +531,7 @@ class MainActivity : ComponentActivity() {
                                         "在手机上打开骑行路线规划") {
                                         openNavigation(this@MainActivity, amap = false)
                                     }
-                                    Text("投到仪表的是 CarWith 的画面。CarWith 停在「CarLife 车机界面」时，里面只有车机版导航，换成骑行导航的唯一办法是让手机显示你要的页面：先在手机上打开骑行导航，再把 CarWith 切到「手机镜像 / 投屏」模式（不同版本叫法不同）。如果 CarWith 不支持整屏镜像，这一项只能在不经 CarLife 的直连输出下生效。",
+                                    Text("这两项只在手机上打开高德 / 百度地图的骑行路线规划。建议流程：先在手机百度地图里选好「公司」并把方式切到「骑行 · 电动车」，点开始导航，再回来启动投屏；仪表上的 CarWith 导航页由 LSPosed 模块强制按骑行算路。CarWith 自带的「地图应用手机版」开关也能让仪表直接显示手机版地图，但那不是 CarWith 原生导航卡片。",
                                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -530,17 +636,47 @@ class MainActivity : ComponentActivity() {
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     Group("声音与按键") {
-                                        Setting(Icons.Outlined.Settings, Indigo, "声音留在手机",
-                                            if (state.keepAudioOnPhone) "已开启（外放与麦克风都留在手机）" else "已关闭（由系统与 CarWith 决定）",
+                                        Setting(ImageVector.vectorResource(R.drawable.ic_output_screen), Indigo,
+                                            "投送音频到车机端",
+                                            if (state.forwardAudio) "开（手机音频 → 车机端，从${state.audioRoute.title}播出）"
+                                            else "关（声音留在手机，按系统路由外放/蓝牙；不投车机端与仪表）",
                                             trailing = {
-                                                Switch(checked = state.keepAudioOnPhone, onCheckedChange = {
-                                                    service?.selectKeepAudio(it)
+                                                Switch(checked = state.forwardAudio, onCheckedChange = {
+                                                    service?.selectForwardAudio(it)
                                                 })
                                             })
-                                        Text("CarWith 连上后会把音频栈切进通话语境、打开蓝牙 SCO，并把外放和麦克风让给“车机”。而这台“车机”就是本应用，它没有音频出口——声音于是等于消失，麦克风也不再是手机的。开启这一项后，投屏期间每 2 秒把通话音路钉回手机外放并关闭 SCO，通话与语音输入都留在手机上，媒体声音也跟着回到手机；每次修正与每次音频设备变化都会写进连接日志，“音频状态”可以随时核对。",
+                                        Text("声音走三段，本应用是中间那段：\n① 手机本机音频（原生） → ② 手机模拟的 CarWith 车机端 → ③ 车机仪表。\n\n这一项只管 ①→②：开着，手机的声音交给车机端，由车机端当作自己的声音播出来（实际还是从手机的喇叭出）；连了真实仪表且它有蓝牙音频通道时，声音跟着画面一起走仪表，手机外放自动安静。\n\n关掉：模块会让 CarWith 停掉自己的音频通道（`close_carwith_audio_channel`），声音回到手机，按系统路由从外放或已连蓝牙播出——这才是真正的“手机原生发声”，音质和音量键都跟平时一样。CarWith 的音频通道是投屏开始时建的，所以改完要重新开始一次投屏。\n\n万一这台 CarWith 不认这个开关（关了还在往 MEDIA 通道送 PCM），本应用会自动补放，日志里会写明，绝不会出现两端都没声。",
                                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
+                                        var routeExpanded by remember { mutableStateOf(false) }
+                                        Box {
+                                            Setting(Icons.Outlined.Settings, Indigo, "车机端喇叭",
+                                                "${state.audioRoute.title}（${state.audioRoute.summary}）",
+                                                enabled = state.forwardAudio) {
+                                                routeExpanded = true
+                                            }
+                                            DropdownMenu(routeExpanded, { routeExpanded = false }) {
+                                                AudioRoute.entries.forEach { route ->
+                                                    DropdownMenuItem(text = {
+                                                        Text("${route.title} · ${route.summary}")
+                                                    }, onClick = {
+                                                        service?.selectAudioRoute(route)
+                                                        routeExpanded = false
+                                                    })
+                                                }
+                                            }
+                                        }
+                                        Text("车机长在手机上，所以「车机端喇叭」实际就是手机的扬声器或已连接的蓝牙设备：\n· 跟随系统（默认）：有蓝牙音频就走蓝牙，没有就外放；\n· 手机外放：固定从手机扬声器播出；\n· 蓝牙设备：优先走已连接的蓝牙音频设备——仪表连上后，它就是仪表喇叭。\n任何档位在目标设备不在时都回退手机扬声器，绝不静音。\n\n仪表是第 ③ 层，不在这里选：它连上后作为蓝牙音频设备出现，画面和声音由「仪表投屏」一起再投一次。\n当前第 ③ 层：" + (if (state.connected) "仪表已连接，投屏时画面与声音会一起投出去" else "仪表未连接，第 ③ 层不生效"),
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Rule()
+                                        Setting(Icons.Outlined.PlayArrow, Indigo, "试听一声",
+                                            "放 1.5 秒 440Hz，走的是媒体通道同一套音轨：听得见说明手机输出来路正常，听不见就是音量/路由/喇叭的问题") {
+                                            service?.playTestTone()
+                                        }
                                         Rule()
                                         var audioText by remember { mutableStateOf("") }
                                         Setting(Icons.Outlined.Refresh, Indigo, "音频状态",
@@ -566,8 +702,8 @@ class MainActivity : ComponentActivity() {
                                                     ZeehoInputBridge.actionName(action),
                                                     if (bound == 0) "未映射" else "按键码 $bound") { keyExpanded = true }
                                                 DropdownMenu(keyExpanded, { keyExpanded = false }) {
-                                                    val candidates = (listOf(4, 19, 20, 21, 22, 23, 24, 25, 66, 82) +
-                                                        (0..32)).distinct().sorted()
+                                                    val candidates = (listOf(4, 19, 20, 21, 22, 23, 24, 25, 66, 82,
+                                                        85, 86, 87, 127) + (0..32)).distinct().sorted()
                                                     candidates.forEach { candidate ->
                                                         DropdownMenuItem(text = {
                                                             Text(if (candidate == 0) "未映射"
@@ -585,6 +721,26 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     }
+                                }
+                                Group("媒体播放控制（非 root）") {
+                                    Setting(Icons.AutoMirrored.Outlined.ArrowBack, Indigo,
+                                        "上一首", "发送媒体键给当前播放器") {
+                                        service?.mediaPrevious()
+                                    }
+                                    Rule()
+                                    Setting(Icons.Outlined.PlayArrow, Blue,
+                                        "播放 / 暂停", "发送媒体键给当前播放器") {
+                                        service?.mediaPlayPause()
+                                    }
+                                    Rule()
+                                    Setting(Icons.AutoMirrored.Outlined.ArrowForward, Indigo,
+                                        "下一首", "发送媒体键给当前播放器") {
+                                        service?.mediaNext()
+                                    }
+                                    Text("这里控制的是手机上的媒体播放器（QQ 音乐、网易云、抖音等），不需要 root，也不依赖 CarWith 是否连接。车把上的键如果能以系统媒体键到达，会自动转交给当前播放器；如果只能从 PXC 帧里读出按键码，就在上面把对应动作绑定到「上一首 / 播放暂停 / 下一首」。",
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 Group("更新") {
                                     Setting(Icons.Outlined.Refresh, Blue, "自动检查更新", trailing = {
@@ -950,8 +1106,17 @@ class MainActivity : ComponentActivity() {
                         .clip(RoundedCornerShape(14.dp)).background(UiColor(0xFF080F24)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (state.carLifeRunning && showLiveSurface) {
+                    if (state.carLifeRunning && showLiveSurface && !state.overlayShowing) {
                         AndroidView(modifier = Modifier.fillMaxSize(), factory = { PreviewView(it, service) })
+                    } else if (state.overlayShowing) {
+                        // 同一时刻画面只能喂一块 Surface，悬浮窗拿着，这里就只放个提示，
+                        // 免得显示一块永远不更新的黑画面。
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Image(painterResource(R.drawable.carwithin_ios_icon), null,
+                                Modifier.size(46.dp).clip(RoundedCornerShape(12.dp)))
+                            Text("画面在悬浮窗里", Modifier.padding(top = 10.dp),
+                                style = MaterialTheme.typography.bodySmall, color = UiColor(0xFF8FA3C8))
+                        }
                     } else {
                         Image(painterResource(R.drawable.carwithin_ios_icon), null,
                             Modifier.size(62.dp).clip(RoundedCornerShape(14.dp)))
@@ -967,6 +1132,68 @@ class MainActivity : ComponentActivity() {
                     shape = RoundedCornerShape(12.dp),
                 ) { Text(if (state.carLifeRunning) "停止 CarLife" else "启动本机 CarLife") }
             }
+        }
+        Group("悬浮窗") {
+            val context = LocalContext.current
+            var overlayWanted by remember { mutableStateOf(state.overlayEnabled) }
+            LaunchedEffect(state.overlayEnabled) { overlayWanted = state.overlayEnabled }
+            Setting(
+                Icons.Outlined.Share, Blue, "悬浮窗投屏",
+                if (state.overlayEnabled) {
+                    "画中画形式浮在其他应用上面。画面区单指操作车机、双指等比缩放；" +
+                        "按住把手条左侧的四向箭头可拖动窗口；⛶ 进全屏横屏，全屏里用返回手势退回小窗。"
+                } else {
+                    "把 CarLife 画面浮在其他应用上面；需要「显示在其他应用上层」权限。"
+                },
+                trailing = {
+                    Switch(overlayWanted, onCheckedChange = { wanted ->
+                        overlayWanted = wanted
+                        if (!wanted) {
+                            service?.setOverlayEnabled(false)
+                        } else if (android.provider.Settings.canDrawOverlays(context)) {
+                            service?.setOverlayEnabled(true)
+                        } else {
+                            overlayWanted = false
+                            requestOverlayPermission()
+                        }
+                    })
+                },
+            )
+            if (state.overlayEnabled) {
+                Rule()
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("悬浮窗大小", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        Text("${(state.overlayScale * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Slider(
+                        value = state.overlayScale,
+                        onValueChange = { service?.setOverlayScale(it) },
+                        valueRange = MirrorOverlay.MIN_SCALE..MirrorOverlay.MAX_SCALE,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("等比例放大缩小；也可以在悬浮窗画面里双指捏合，或用把手条上的 − / +。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Group("导航接续") {
+            val context = LocalContext.current
+            var handoff by remember { mutableStateOf(NaviHandoff.isEnabled(context)) }
+            Setting(
+                Icons.Outlined.PlayArrow, Indigo, "连上后接着导航",
+                "CarWith 连上后只会停在巡航页。开着这个，投屏一连上就把手机上这次导航的目的地补进车机，"
+                    + "车机直接从巡航切进导航（目的地由模块在百度地图里记下）。",
+                trailing = {
+                    Switch(handoff, onCheckedChange = {
+                        handoff = it
+                        NaviHandoff.setEnabled(context, it)
+                    })
+                },
+            )
         }
         Group("输出") {
             Setting(Icons.Outlined.Share, Indigo, "当前输出", state.model.title) { showOutput() }
@@ -1075,7 +1302,8 @@ class MainActivity : ComponentActivity() {
         val uri = if (amap)
             "androidamap://route?sourceApplication=CarWithin&dev=1&t=3"
         else
-            "baidumap://map/direction?mode=riding&src=CarWithin"
+            "baidumap://map/direction?origin=我的位置&destination=公司&mode=riding" +
+                "&riding_type=1&vehicle=1&src=CarWithin"
         val pkg = if (amap) "com.autonavi.minimap" else "com.baidu.BaiduMap"
         val direct = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(uri))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -1096,7 +1324,7 @@ class MainActivity : ComponentActivity() {
             }
             Toast.makeText(activity, "未安装${if (amap) "高德" else "百度"}地图", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(activity, "已在手机上打开骑行导航，切到 CarWith 手机镜像即可投到仪表",
+            Toast.makeText(activity, "已在手机上打开骑行路线；要投到仪表请把「导航方式」设为骑行",
                 Toast.LENGTH_LONG).show()
         }
     }
@@ -1104,6 +1332,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** Quick Settings tile -> activity hand-off for a foreground-safe start. */
         const val EXTRA_AUTO_START = "com.example.carwithin.AUTO_START"
+        /** 悬浮窗点 ⛶ 时用：直接进全屏横屏页。 */
+        const val EXTRA_FULLSCREEN = "com.example.carwithin.FULLSCREEN"
     }
 }
 

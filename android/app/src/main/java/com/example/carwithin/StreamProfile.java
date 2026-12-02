@@ -108,6 +108,10 @@ public record StreamProfile(int width, int height, int fps, int bitrate, int rot
     }
     /** Output placement in display coordinates, independent of Android so scaling can be tested. */
     public float[] rect(int sourceWidth,int sourceHeight) {
+        return rect(sourceWidth, sourceHeight, width, height);
+    }
+
+    float[] rect(int sourceWidth,int sourceHeight,int width,int height) {
         if(sourceWidth<=0||sourceHeight<=0)throw new IllegalArgumentException("源尺寸无效");
         int w=rotation%180==0?sourceWidth:sourceHeight,h=rotation%180==0?sourceHeight:sourceWidth;
         if(scale==Scale.STRETCH)return new float[]{0,0,width,height};

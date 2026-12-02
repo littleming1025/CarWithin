@@ -18,7 +18,8 @@ internal object AndroidUpdates {
     private const val MANIFEST = "update.json"
     private const val DAY = 24 * 60 * 60 * 1000L
     private const val RETRY = 15 * 60 * 1000L
-    private val safeTag = Regex("v[0-9]+(?:\\.[0-9]+){1,2}")
+    private val safeTag = Regex("(?:android-)?v[0-9]+(?:\\.[0-9]+){1,2}")
+    private val safeVersion = Regex("[0-9]+(?:\\.[0-9]+){1,2}")
     private val safeApk = Regex("[a-zA-Z0-9._-]+\\.apk")
     private val digest = Regex("[a-fA-F0-9]{64}")
 
@@ -50,12 +51,25 @@ internal object AndroidUpdates {
     }
 
     suspend fun history(): List<Release> = withContext(Dispatchers.IO) {
-        candidates().map { it.release }
+        val releases = candidates().map { it.release }
+        val tags = releases.map { it.tag }.toSet()
+        releases.filter { it.tag.startsWith("android-") || "android-${it.tag}" !in tags }
     }
 
     suspend fun inspect(): Update? = withContext(Dispatchers.IO) {
-        val latest = JSONObject(read("$API/latest", 1024 * 1024))
-        candidate(latest)?.let(::metadata)
+        var firstFailure: Exception? = null
+        val updates = candidates().mapNotNull { entry ->
+            try {
+                metadata(entry)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (firstFailure == null) firstFailure = error
+                null
+            }
+        }
+        updates.maxWithOrNull(compareBy<Update> { it.build }.thenBy { it.release.tag.startsWith("android-") })
+            ?: firstFailure?.let { throw it }
     }
 
     private fun candidates(): List<Candidate> {
@@ -92,7 +106,10 @@ internal object AndroidUpdates {
         val minSdk = json.optInt("minSdk", 26)
         val apk = json.getString("apkName")
         val sha256 = json.getString("sha256")
-        check(tag == "v$version" &&
+        val declaredTag = json.optString("releaseTag")
+        val matchesTag = if (tag.startsWith("android-")) tag == "android-v$version"
+            else tag == "v$version" || declaredTag == tag
+        check(safeVersion.matches(version) && matchesTag && (declaredTag.isEmpty() || declaredTag == tag) &&
             build > 0 && minSdk >= 26 && safeApk.matches(apk) && digest.matches(sha256)
         ) { "Android 更新清单内容无效" }
         val download = "$REPO/releases/download/$tag/$apk"

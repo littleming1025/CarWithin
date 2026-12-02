@@ -48,6 +48,12 @@ public final class H264Decoder {
     private Bitmap bitmap;
     private long frameIndex;
     private int lastLuma = -1;
+    /** 解码器忙时主动丢掉的帧数，避免把反压传到 CarLife 网络读线程。 */
+    private volatile long dropped;
+
+    public long getDropped() {
+        return dropped;
+    }
 
     public H264Decoder(Listener listener) {
         this.listener = listener;
@@ -160,13 +166,17 @@ public final class H264Decoder {
     // ------------------------------------------------------------ 解码
 
     private void queue(byte[] data, int off, int len, long ptsUs) {
-        int index = codec.dequeueInputBuffer(8000);
+        // 这是 carlife-video 读线程调用链的一部分。以前这里最长等 48 秒，缓冲区一满就
+        // 反向压住 TCP，手机端随即把推流降到十几帧——正是「先高后低」的来历。
+        // 现在解码忙就丢帧：画面最多花屏到下一个 IDR，但不能让网络读线程停住。
+        int index = codec.dequeueInputBuffer(0);
         if (index < 0) {
             drain();
-            index = codec.dequeueInputBuffer(40000);
+            index = codec.dequeueInputBuffer(0);
         }
         if (index < 0) {
-            throw new IllegalStateException("解码器输入缓冲区超时");
+            dropped++;
+            return;
         }
         ByteBuffer in = codec.getInputBuffer(index);
         if (in == null || in.capacity() < len) {

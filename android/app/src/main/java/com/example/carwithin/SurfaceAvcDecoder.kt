@@ -54,10 +54,17 @@ internal class SurfaceAvcDecoder(private val callbackHandler: Handler) {
         }
         val decoder = checkNotNull(codec)
         drain(decoder)
-        val index = decoder.dequeueInputBuffer(10_000)
+        var index = decoder.dequeueInputBuffer(0)
+        if (index < 0) {
+            // 解码器忙就丢帧，绝不阻塞 carlife-video 读线程：这里等 10 秒，手机端 TCP
+            // 就会因为收不到确认而把推流帧率从 30 一路降到十几帧，表现为「刚开始很高，
+            // 后面掉到一二十帧」。丢掉的是 IDR 时关掉解码器，等下一个关键帧重建。
+            drain(decoder)
+            index = decoder.dequeueInputBuffer(0)
+        }
         if (index < 0) {
             dropped++
-            closeCodec()
+            if (key) closeCodec()
             return
         }
         val buffer = checkNotNull(decoder.getInputBuffer(index))

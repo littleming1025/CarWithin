@@ -125,6 +125,14 @@ public final class CarLifeLink {
         /** 一帧 H.264（Annex-B，已解密）。 */
         void onVideoFrame(byte[] data, long timestampSec);
 
+        /**
+         * 一帧媒体音频（已解密）。
+         *
+         * 手机端在投屏开始时会把媒体声音改道进 REMOTE_SUBMIX 再走 MEDIA 通道送来；车机若不
+         * 播放，用户两边都听不到。默认实现保持“只统计不播放”的旧行为，播放由上层决定。
+         */
+        default void onAudio(byte[] data, int timestamp) {}
+
         /** 会话结束（正常停止或出错）。 */
         void onClosed(String reason);
     }
@@ -177,17 +185,42 @@ public final class CarLifeLink {
     private int cmdLogCount;
     private final AtomicLong videoBytes = new AtomicLong();
     private final AtomicLong videoFrames = new AtomicLong();
+    private final AtomicLong audioBytes = new AtomicLong();
+    private final AtomicLong audioFrames = new AtomicLong();
+
+    /** false = 「只投画面」：不建立 MEDIA/TTS/VR 通道，让手机自己决定声音去哪。 */
+    private final boolean forwardAudio;
+
+    /**
+     * 车机端声明的车型：0 乘用车 / 1 电动车（骑行） / 2 摩托车。
+     *
+     * CarWith 收到 `NAVI_TYPE` 后会把车机界面的导航方式切过去（骑行时还会读 `BIKE_NAVI`），
+     * 于是仪表上看到的是 CarWith 自己的骑行导航，而不是手机镜像。
+     */
+    private final int naviType;
 
     public CarLifeLink(Callback callback, int width, int height, int fps) {
-        this(callback, CarLifeProfile.OPPO, width, height, fps);
+        this(callback, CarLifeProfile.OPPO, width, height, fps, true, 0);
     }
 
     public CarLifeLink(Callback callback, CarLifeProfile profile, int width, int height, int fps) {
+        this(callback, profile, width, height, fps, true, 0);
+    }
+
+    public CarLifeLink(Callback callback, CarLifeProfile profile, int width, int height, int fps,
+                       boolean forwardAudio) {
+        this(callback, profile, width, height, fps, forwardAudio, 0);
+    }
+
+    public CarLifeLink(Callback callback, CarLifeProfile profile, int width, int height, int fps,
+                       boolean forwardAudio, int naviType) {
         this.callback = callback;
         this.profile = profile == null ? CarLifeProfile.GENERIC : profile;
         this.reqWidth = width;
         this.reqHeight = height;
         this.reqFps = fps;
+        this.forwardAudio = forwardAudio;
+        this.naviType = naviType;
     }
 
     public int getCanvasWidth() {
@@ -263,10 +296,17 @@ public final class CarLifeLink {
                     if (ch == Channel.CMD) {
                         continue;
                     }
+                    // 音频通道必须始终建立：小米 CarWith 引擎只有在车机把 MEDIA/TTS/VR
+                    // 全部连上后才下发准入（0x1004B）、加密就绪，进而推画布。上一版
+                    // 「只投画面」时干脆不连音频通道，结果握手卡在功能表之后、完全没有
+                    // 视频帧——投屏看起来就是「投不上」。
+                    // 声音是否真的播出，由上层 CarLifeAudio 决定：不投送时它不启动，
+                    // 收到的媒体帧在这里直接丢弃，不改系统路由，声音自然留在手机。
                     install(ch, open(loopback, ch, deadline, 800));
                 }
-                state("七个通道全部连通");
-                d("七个通道全部连通（第 " + attempt + " 次尝试）");
+                int count = sockets.size();
+                state(count + " 个通道连通" + (forwardAudio ? "" : "（只投画面，音频帧丢弃）"));
+                d(count + " 个通道连通（第 " + attempt + " 次尝试）" + (forwardAudio ? "" : "，只投画面"));
                 startThreads();
                 return;
             } catch (SocketTimeoutException e) {
@@ -305,6 +345,9 @@ public final class CarLifeLink {
         int budget = budget(deadline, wantMs);
         Socket s = new Socket();
         try {
+            // 视频帧是大帧突发流。接收缓冲太小的话，解码线程稍有停顿就会把 TCP 窗口压死，
+            // 手机端随即降帧；给视频通道留 1 MB 吸收这种抖动。
+            s.setReceiveBufferSize(ch == Channel.VIDEO ? 1024 * 1024 : 256 * 1024);
             s.connect(new InetSocketAddress(addr, ch.port), budget);
         } catch (IOException e) {
             s.close();
@@ -327,6 +370,10 @@ public final class CarLifeLink {
         daemon("carlife-cmd", () -> readLoop(Channel.CMD));
         daemon("carlife-video", () -> readLoop(Channel.VIDEO));
         for (Channel ch : new Channel[]{Channel.MEDIA, Channel.TTS, Channel.VR, Channel.DATA}) {
+            // 「只投画面」模式下音频通道没有建立，不能起读取线程（会 NPE）。
+            if (sockets.get(ch) == null) {
+                continue;
+            }
             daemon("carlife-" + ch.name().toLowerCase(), () -> readLoop(ch));
         }
         // 车机先发版本协商
@@ -428,11 +475,37 @@ public final class CarLifeLink {
                 callback.onVideoFrame(body, f.timestamp);
                 break;
             }
-            case MEDIA:
+            case MEDIA: {
+                byte[] body = f.body;
+                if (body.length == 0) {
+                    return;
+                }
+                // MEDIA 通道是**明文 PCM**，不能解密。
+                //
+                // 早期版本对所有通道统一调用 tryDecrypt：真正的密文（画面、控制）解得开，
+                // 明文 PCM 绝大多数会被 PKCS5 判为非法而回退成原文，所以“看起来没问题”。
+                // 但明文帧偶尔会被判成合法填充——尤其是样本值连续重复的段落（静音、持续音），
+                // 同样一段数据每次都得到同样的判定——于是那一整段全被 AES 解成随机噪声，
+                // 听起来就是“干净的音乐 → 一大段刺啦 → 又回到音乐”循环。
+                // 视频/控制通道依然是加密的，解密只对它们做。
+                long n = audioFrames.incrementAndGet();
+                audioBytes.addAndGet(body.length);
+                if (n <= 3) {
+                    d("媒体音频帧 #" + n + " 消息=" + f.messageId + " 字节=" + body.length
+                            + " 头=" + hexHead(body));
+                }
+                // 每轮媒体流开头会有一条 8 字节的格式声明（44100/2/16 的 protobuf），
+                // 它不是 PCM，当成采样播出去就是开头一声“咔”，直接跳过。
+                if (body.length < 64) {
+                    break;
+                }
+                callback.onAudio(body, f.timestamp);
+                break;
+            }
             case TTS:
             case VR:
             case DATA:
-                // 本应用不转发音频，只做统计与丢弃
+                // 语音播报/语音识别/数据面暂不转发，只做统计与丢弃
                 break;
             default:
                 break;
@@ -677,18 +750,28 @@ public final class CarLifeLink {
             return;
         }
         try {
-            Proto.Writer encryption = new Proto.Writer()
-                    .str(1, "CONTENT_ENCRYPTION").int32(2, 1);
-            Proto.Writer resolution = new Proto.Writer()
-                    .str(1, "DISABLE_RESOLUTION_OPTION").int32(2, 1);
-            Proto.Writer body = new Proto.Writer()
-                    .int32(1, 2)
-                    .message(2, encryption.toByteArray())
-                    .message(2, resolution.toByteArray());
+            java.util.List<byte[]> entries = new java.util.ArrayList<>();
+            entries.add(new Proto.Writer()
+                    .str(1, "CONTENT_ENCRYPTION").int32(2, 1).toByteArray());
+            entries.add(new Proto.Writer()
+                    .str(1, "DISABLE_RESOLUTION_OPTION").int32(2, 1).toByteArray());
+            // 车型：CarWith 据此把车机界面的导航方式切成 乘用车 / 骑行 / 摩托车。
+            entries.add(new Proto.Writer()
+                    .str(1, "NAVI_TYPE").int32(2, naviType).toByteArray());
+            if (naviType == 1) {
+                // 骑行时 CarWith 还要求 BIKE_NAVI=1 才会把地图 provider 切到骑行。
+                entries.add(new Proto.Writer()
+                        .str(1, "BIKE_NAVI").int32(2, 1).toByteArray());
+            }
+            Proto.Writer body = new Proto.Writer().int32(1, entries.size());
+            for (byte[] entry : entries) {
+                body.message(2, entry);
+            }
             sendCmd(MSG_FEATURES, body.toByteArray());
             featureResponseSent = true;
-            state("已声明小米 4.1 功能（加密 + 保留请求尺寸）");
-            d("已发送小米 4.1 功能表");
+            state("已声明小米 4.1 功能（加密 + 保留请求尺寸 + 车型 " + naviType + "）");
+            d("已发送小米 4.1 功能表：车型=" + naviType
+                    + (naviType == 1 ? "（骑行，BIKE_NAVI=1）" : ""));
         } catch (IOException e) {
             d("发送小米功能表失败：" + e);
         }
@@ -806,6 +889,17 @@ public final class CarLifeLink {
     }
 
     // ------------------------------------------------------------ 帧收发
+
+    /** 前 12 个字节的十六进制，用来判断音频到底是 PCM 还是 AAC。 */
+    private static String hexHead(byte[] data) {
+        int n = Math.min(12, data.length);
+        StringBuilder sb = new StringBuilder(n * 3);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(' ');
+            sb.append(String.format(java.util.Locale.US, "%02x", data[i] & 0xFF));
+        }
+        return sb.toString();
+    }
 
     private static final class Frame {
         final Channel channel;

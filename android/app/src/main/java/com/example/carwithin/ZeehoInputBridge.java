@@ -18,6 +18,7 @@ import java.util.Map;
  */
 final class ZeehoInputBridge {
     static final int UP = 1, DOWN = 2, LEFT = 3, RIGHT = 4, CONFIRM = 5, BACK = 6;
+    static final int MEDIA_PLAY_PAUSE = 7, MEDIA_NEXT = 8, MEDIA_PREVIOUS = 9;
     private static final String PREFS = "zeeho_input";
     private ZeehoInputBridge() {}
 
@@ -29,6 +30,9 @@ final class ZeehoInputBridge {
             case RIGHT -> "右";
             case CONFIRM -> "确认";
             case BACK -> "返回";
+            case MEDIA_PLAY_PAUSE -> "播放 / 暂停";
+            case MEDIA_NEXT -> "下一首";
+            case MEDIA_PREVIOUS -> "上一首";
             default -> "未映射";
         };
     }
@@ -40,10 +44,16 @@ final class ZeehoInputBridge {
         if ("右".equals(name)) return RIGHT;
         if ("确认".equals(name)) return CONFIRM;
         if ("返回".equals(name)) return BACK;
+        if ("播放 / 暂停".equals(name)) return MEDIA_PLAY_PAUSE;
+        if ("下一首".equals(name)) return MEDIA_NEXT;
+        if ("上一首".equals(name)) return MEDIA_PREVIOUS;
         return 0;
     }
 
-    static int[] actions() { return new int[]{UP, DOWN, LEFT, RIGHT, CONFIRM, BACK}; }
+    static int[] actions() {
+        return new int[]{UP, DOWN, LEFT, RIGHT, CONFIRM, BACK,
+                MEDIA_PLAY_PAUSE, MEDIA_NEXT, MEDIA_PREVIOUS};
+    }
 
     /** Best-effort key code extraction. Returns -1 when the frame does not carry a usable code. */
     static int code(byte[] payload) {

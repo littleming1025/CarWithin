@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
@@ -10,9 +11,14 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- 悬浮窗（把 CarLife 画面浮在其他应用上面）：需要「显示在其他应用上层」 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
     <queries>
         <package android:name="com.oplus.ocar" />
@@ -22,6 +28,11 @@
         <package android:name="com.baidu.carlife.xiaomi" />
         <package android:name="com.hihonor.auto" />
         <package android:name="com.baidu.carlife.honor" />
+        <!-- 自动打开地图要用到百度地图；Android 11+ 不声明就查不到 -->
+        <package android:name="com.baidu.BaiduMap" />
+        <package android:name="com.autonavi.minimap" />
+        <!-- 配套的 LSPosed 模块：装了才显示「车机全屏」可用 -->
+        <package android:name="com.xmz28.carwithin.xposed" />
     </queries>
 
     <application
@@ -63,6 +74,16 @@
                 android:resource="@xml/zeeho_key_accessibility" />
         </service>
         <receiver
+            android:name=".NaviDestReceiver"
+            android:exported="true">
+            <intent-filter>
+                <!-- LSPosed 模块从百度地图进程发来「用户这次导航要去哪儿」 -->
+                <action android:name="com.xmz28.carwithin.action.DEST" />
+                <!-- 以及「车机已经进导航了」，收到就停止重复补发 -->
+                <action android:name="com.xmz28.carwithin.action.CAR_NAVI_ON" />
+            </intent-filter>
+        </receiver>
+        <receiver
             android:name=".MediaButtonReceiver"
             android:exported="true">
             <intent-filter>
@@ -75,7 +96,9 @@
             android:label="@string/app_name"
             android:launchMode="singleTop"
             android:theme="@style/Theme.CarWithin"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize"
+            tools:ignore="DiscouragedApi"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
 

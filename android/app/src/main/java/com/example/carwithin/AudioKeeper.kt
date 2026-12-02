@@ -9,20 +9,27 @@ import android.os.Handler
 import android.os.Looper
 
 /**
- * Keeps sound on the phone while the cluster mirrors the screen.
+ * Decides, and keeps enforcing, where projection sound goes.
  *
  * When CarWith/CarLife starts a projection session it also grabs the audio path: it puts the
  * audio stack into communication mode, turns Bluetooth SCO on and lets the "car" own the speaker
- * and the microphone. On this bike there is no car audio sink at all — the HID link is BLE only —
- * so the audio simply goes nowhere: media turns quiet and the phone's microphone is no longer the
- * one being recorded.
+ * and the microphone. On this bike there is no car audio sink of its own — the "car" is this app
+ * — so the audio simply goes nowhere: media turns quiet and the phone's microphone is no longer
+ * the one being recorded.
  *
  * There is no public API to override another app's media routing, but everything that matters
- * here is communication routing, and that *is* controllable:
+ * here is *communication* routing, and that is controllable through [AudioManager]:
  *
  *  - pick the phone's built-in speaker as the communication device (`setCommunicationDevice`),
  *    which also brings the built-in microphone back for calls and voice input;
  *  - keep speakerphone on and Bluetooth SCO off, so the call path never lands on the cluster;
+ *
+ * [AudioRoute.SYSTEM] follows the phone: it enforces the Bluetooth sink when one is connected and
+ * the phone speaker otherwise, so "跟随系统" still undoes CarWith's hijack instead of leaving the
+ * phone muted on the earpiece. [AudioRoute.PHONE] and [AudioRoute.BLUETOOTH] are hard choices.
+ *
+ * The instrument is *not* a route here: it is the third hop (re-casting what this head unit shows),
+ * and once paired it simply shows up as a Bluetooth audio device.
  *
  * The guard re-runs every two seconds because CarLife re-asserts its routing while connecting.
  * Every change it makes and every output-device change is written to the connection log, so the
@@ -39,16 +46,22 @@ internal object AudioKeeper {
     private var appContext: Context? = null
     private var lastCorrectionAt = 0L
     private var suppressedCorrections = 0
+    private var route = AudioRoute.PHONE
 
     private const val TICK_MS = 2_000L
 
     fun isActive(): Boolean = active
 
-    fun start(context: Context, log: (String) -> Unit) {
-        if (active) return
+    fun currentRoute(): AudioRoute = route
+
+    fun start(context: Context, route: AudioRoute = AudioRoute.PHONE, log: (String) -> Unit) {
+        if (active && this.route == route) return
+        // A route change while projecting restarts the enforcement loop with the new target.
+        if (active) stop(announce = false)
         val manager = runCatching { context.getSystemService(AudioManager::class.java) }.getOrNull()
             ?: return
         audio = manager
+        this.route = route
         appContext = context.applicationContext
         report = log
         active = true
@@ -77,7 +90,7 @@ internal object AudioKeeper {
         looper.postDelayed(job, TICK_MS)
     }
 
-    fun stop() {
+    fun stop(announce: Boolean = true) {
         if (!active) return
         active = false
         ticker?.let { handler?.removeCallbacks(it) }
@@ -91,7 +104,9 @@ internal object AudioKeeper {
         appContext = null
         audio = null
         handler = null
-        report?.invoke("音频守护已停止：通话与麦克风恢复系统默认路由")
+        if (announce) {
+            report?.invoke("音频守护已停止：通话与麦克风恢复系统默认路由")
+        }
         report = null
     }
 
@@ -100,6 +115,7 @@ internal object AudioKeeper {
         val manager = runCatching { context.getSystemService(AudioManager::class.java) }.getOrNull()
             ?: return "这台手机没有音频服务"
         return buildString {
+            append("当前策略：").append(route.title).append("（").append(route.summary).append("）").append('\n')
             append("模式：").append(modeName(manager.mode))
             append("，外放：").append(if (manager.isSpeakerphoneOn) "开" else "关")
             append("，蓝牙 SCO：").append(if (manager.isBluetoothScoOn) "开" else "关").append('\n')
@@ -119,6 +135,24 @@ internal object AudioKeeper {
     }
 
     private fun enforce(manager: AudioManager, announce: Boolean) {
+        when (route) {
+            AudioRoute.PHONE -> enforcePhone(manager, announce)
+            AudioRoute.BLUETOOTH -> enforceBluetooth(manager, announce)
+            // 「跟随系统」：车机喇叭跟着手机走——有蓝牙音频就它，没有就外放。
+            AudioRoute.SYSTEM -> {
+                val hasBluetooth = runCatching {
+                    manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    }
+                }.getOrDefault(false)
+                if (hasBluetooth) enforceBluetooth(manager, announce) else enforcePhone(manager, announce)
+            }
+        }
+    }
+
+    /** Keep speaker and microphone on the phone. */
+    private fun enforcePhone(manager: AudioManager, announce: Boolean) {
         val changes = ArrayList<String>(3)
         runCatching {
             if (manager.isBluetoothScoOn) {
@@ -153,7 +187,8 @@ internal object AudioKeeper {
                 lastCorrectionAt = now
                 suppressedCorrections = 0
                 report?.invoke(
-                    (if (announce) "音频守护已开启：" else "音频守护：") + changes.joinToString("、") +
+                    (if (announce) "音频守护已开启（手机）：" else "音频守护（手机）：") +
+                        changes.joinToString("、") +
                         (if (changes.isEmpty()) "已保持手机外放与手机麦克风" else "") + extra
                 )
             } else {
@@ -162,6 +197,50 @@ internal object AudioKeeper {
         }
         // Audible on the phone only if the cluster is not also holding the audio profile.
         if (announce) appContext?.let { context -> BluetoothAudioGuard.advice(context)?.let { report?.invoke(it) } }
+        describe(if (announce) "投屏开始时的音频状态" else null)
+    }
+
+    /**
+     * 只想让声音从已连接的蓝牙设备出来。媒体路由本身由 Android 决定（A2DP 连上后
+     * STREAM_MUSIC 自然就走它），这里只把通话通路也指过去，并避免误开窄带 SCO。
+     */
+    private fun enforceBluetooth(manager: AudioManager, announce: Boolean) {
+        val outputs = runCatching { manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }
+            .getOrDefault(emptyArray())
+        val a2dp = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+        val changes = ArrayList<String>(2)
+        if (a2dp == null) {
+            if (announce) {
+                report?.invoke("音频（蓝牙）：没有找到已连接的蓝牙音频设备，声音仍由系统默认路由输出")
+                describe("投屏开始时的音频状态")
+            }
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            val current = manager.communicationDevice
+            if (current?.id != a2dp.id &&
+                runCatching { manager.setCommunicationDevice(a2dp) }.getOrDefault(false)
+            ) {
+                changes.add("通话音路切到" + deviceName(a2dp))
+            }
+        }
+        runCatching {
+            if (manager.isBluetoothScoOn) {
+                manager.isBluetoothScoOn = false
+                changes.add("关闭蓝牙 SCO（媒体走 A2DP，不走窄带通话）")
+            }
+        }
+        if (changes.isNotEmpty() || announce) {
+            val now = System.currentTimeMillis()
+            if (announce || now - lastCorrectionAt >= 60_000) {
+                lastCorrectionAt = now
+                suppressedCorrections = 0
+                report?.invoke(
+                    (if (announce) "音频守护已开启（蓝牙）：" else "音频守护（蓝牙）：") +
+                        changes.joinToString("、").ifEmpty { "媒体声音由系统输出到" + deviceName(a2dp) }
+                )
+            }
+        }
         describe(if (announce) "投屏开始时的音频状态" else null)
     }
 

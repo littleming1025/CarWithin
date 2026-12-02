@@ -3,7 +3,7 @@ package com.example.carwithin;
 import android.graphics.Bitmap;
 import android.opengl.*;
 import android.os.Handler;
-import android.os.Looper;
+import android.os.HandlerThread;
 import android.graphics.SurfaceTexture;
 import android.view.Surface;
 import java.nio.*;
@@ -24,6 +24,13 @@ final class GpuEncoderSurface implements AutoCloseable {
     private int videoProgram,videoTextureId,videoSampler,videoMatrix,videoPosition,videoUv;
     private SurfaceTexture videoTexture;
     private Surface videoSurface;
+    /** 帧到达计数必须在专用线程自增；挂在主线程会被 CarWith 的 UI 堵住，计数被合并，
+     *  表现为「来源帧率从 30 掉到十几」，其实解码还在跑，只是回调迟到了。 */
+    private static final HandlerThread FRAME_THREAD;
+    static {
+        FRAME_THREAD=new HandlerThread("carwithin-frame-available");
+        FRAME_THREAD.start();
+    }
     private final AtomicLong videoArrivals=new AtomicLong();
     private long videoConsumed;
     private final float[] videoTransform=new float[16];
@@ -93,7 +100,7 @@ final class GpuEncoderSurface implements AutoCloseable {
         GLES20.glTexParameteri(TEXTURE_EXTERNAL,GLES20.GL_TEXTURE_WRAP_T,GLES20.GL_CLAMP_TO_EDGE);
         videoTexture=new SurfaceTexture(videoTextureId);
         videoTexture.setDefaultBufferSize(bufferWidth,bufferHeight);
-        videoTexture.setOnFrameAvailableListener(st->videoArrivals.incrementAndGet(),new Handler(Looper.getMainLooper()));
+        videoTexture.setOnFrameAvailableListener(st->videoArrivals.incrementAndGet(),new Handler(FRAME_THREAD.getLooper()));
         videoSurface=new Surface(videoTexture);
         String vertex="attribute vec2 aPosition;attribute vec2 aUv;uniform mat4 uMatrix;varying vec2 vUv;"
             +"void main(){gl_Position=vec4(aPosition,0.0,1.0);vUv=(uMatrix*vec4(aUv,0.0,1.0)).xy;}";

@@ -191,6 +191,12 @@ final class TailingConnection implements AutoCloseable {
                         long time=System.currentTimeMillis();response=new JSONObject().put("time",time).put("currentTime",time+TimeZone.getDefault().getOffset(time)).put("currentTimeZone",TimeZone.getDefault().getID()).toString();break;
                     case 0x80000010:reply=false;break;
                     case 0x20021:case 0x20031:reply=false;break; // Responses, never requests.
+                    case 0x103b0:
+                        // 上游 iOS 1.0.8 的修复：AE4i Pro+ 会下发 0x103b0 UUID 扩展校验，
+                        // 只记不回会让仪表等不到 0x103b1，约 10 秒后主动断开会话。
+                        if(!ae4i())throw new IOException("意外的 "+brand()+" 扩展校验 0x103b0");
+                        listener.log("极核扩展校验 0x103b0：已回 0x103b1（避免约 10 秒后仪表断链）");
+                        break; // reply=true → sendControl(s, 0x103b1, null)
                     default:
                         if(ae4i()){input("会话控制",cmd,m.payload());reply=false;break;}
                         throw new IOException("未支持的 "+brand()+" 协商命令 0x"+Integer.toHexString(cmd));

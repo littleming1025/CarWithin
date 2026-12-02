@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:allowBackup="false"
+        android:icon="@android:drawable/ic_menu_mylocation"
+        android:label="CarWithin 骑行模块">
+
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="true"
+            android:label="CarWithin 骑行模块"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 把开关暴露给被 hook 的 CarWith / 百度地图。LSPosed 的 prefs 镜像权限不够，
+             provider 是可靠的跨进程只读通道。 -->
+        <provider
+            android:name=".HookProvider"
+            android:authorities="com.xmz28.carwithin.xposed.config"
+            android:exported="true" />
+
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="车机地图卡两种模式：镜像跟随手机版百度地图，或让车机端调起自己的导航卡（车机模式），可强制骑行。开关在本模块的设置页里。" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="93" />
+        <!-- 打开后 LSPosed 会把本模块的 prefs 镜像到被 hook 的进程可读的位置，
+             目标进程用 XSharedPreferences 就能读到界面上的开关。 -->
+        <meta-data
+            android:name="xposedsharedprefs"
+            android:value="true" />
+    </application>
+
+</manifest>

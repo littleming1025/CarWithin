@@ -48,7 +48,9 @@ internal object MediaKeys {
                 val event = mediaButtonIntent.keyEvent()
                 if (event == null) return super.onMediaButtonEvent(mediaButtonIntent)
                 ZeehoKeyCapture.noteMediaKey(event, "媒体会话")
-                return true
+                // 采集按键时吞掉；平时让媒体键继续控制当前播放器。
+                if (ZeehoKeyCapture.state.value.active) return true
+                return MediaControl.handle(app, event)
             }
         }, Handler(Looper.getMainLooper()))
         media.setFlags(
