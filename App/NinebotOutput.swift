@@ -11,6 +11,9 @@ final class NinebotOutput {
     static let sevenInchFormat = (width: 1024, height: 600, fps: 25)
     static let fourThreeFormat = (width: 480, height: 272, fps: 10)
 
+    private static let reportKey = "ninebot43LastProjectionReport"
+    static var lastProjectionReport: String? { UserDefaults.standard.string(forKey: reportKey) }
+
     enum Mode {
         case fiveInch, sevenInch, fourThreeInch
     }
@@ -79,7 +82,13 @@ final class NinebotOutput {
         private var jpegTimestamp: UInt32 = 0
         private var jpegFramesSent = 0
         private var jpegFramesDropped = 0
+        private var pendingJPEGInputTime: TimeInterval?
+        private var lastJPEGDeliveryMS: Int?
         private var lastJPEGReport = 0.0
+        // Only a reply to a recent, successfully sent probe can enable 4.3-inch video.
+        private static let jpegReplyTimeout: TimeInterval = 4
+        private var pendingJPEGHeartbeats: [UInt32: TimeInterval] = [:]
+        private var startupRetries = 0
         private var decoder: TailingH264Decoder?
         private var encoder: H264Encoder?
         private var parameters = VideoParameterSets(codec: .h264)
@@ -97,11 +106,13 @@ final class NinebotOutput {
         private var sentPicture = false
         private var acknowledgedVideo = false
         private var nextVideoFrame = 0.0
+        private var jpegSendScheduled = false
         private var status = ""
 
         func setBMSOverlay(_ image: CGImage?, configuration: ANTBMSCardConfiguration) {
             canvas.setBMSOverlay(image, configuration: configuration)
             fresh = true
+            scheduleFreshJPEG()
         }
 
         init(queue: DispatchQueue, mode: Mode, onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
@@ -115,12 +126,13 @@ final class NinebotOutput {
         }
 
         func start(_ local: String, _ target: String) {
-            guard active else { return }
+            guard lock.withLock({ !cancelled && acceptingFrames }) else { return }
             do {
                 let videoPort = NinebotH264Packetizer.videoPort
                 let controlPort = NinebotH264Packetizer.controlPort
-                video = try NinebotUDPSocket(localIP: local, localPort: videoPort, remoteIP: target, remotePort: videoPort)
+                let videoSocket = try NinebotUDPSocket(localIP: local, localPort: videoPort, remoteIP: target, remotePort: videoPort)
                 control = try NinebotUDPSocket(localIP: local, localPort: controlPort, remoteIP: target, remotePort: controlPort)
+                video = videoSocket
                 report(sevenInch ? CWL("等待九号 7 寸仪表回应…") : CWL("等待九号仪表回应…"))
                 switch mode {
                 case .fourThreeInch: onLog(CWL("九号 4.3 寸：JPEG/RTP UDP 5012 · RTCP UDP 5013 · 480×272 · 最高 10 FPS"))
@@ -132,6 +144,13 @@ final class NinebotOutput {
                 timer.setEventHandler { [weak self] in self?.tick() }
                 self.timer = timer
                 timer.resume()
+            } catch let error as NinebotSocketError where usesJPEG && (error.isTransient || error.isRoutingError) && startupRetries < 8 {
+                startupRetries += 1
+                if startupRetries == 1 {
+                    onLog(error.localizedDescription)
+                }
+                report(CWL("未收到仪表回应，请检查 Wi-Fi 和仪表 IP。"))
+                queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.start(local, target) }
             } catch { fail(error) }
         }
 
@@ -154,14 +173,15 @@ final class NinebotOutput {
             }
             if needsKeyframe { requestKeyframe() }
             guard accepted else { return }
+            let inputTime = usesJPEG ? ProcessInfo.processInfo.systemUptime : nil
             queue.async { [self] in
                 defer { lock.withLock { queued -= 1 } }
                 guard lock.withLock({ !cancelled && acceptingFrames }) else { return }
-                decode(data, keyframe: keyframe)
+                decode(data, keyframe: keyframe, inputTime: inputTime)
             }
         }
 
-        private func decode(_ data: Data, keyframe: Bool) {
+        private func decode(_ data: Data, keyframe: Bool, inputTime: TimeInterval?) {
             do {
                 var picture: [Data] = []
                 for unit in try AnnexB.units(in: data) {
@@ -196,7 +216,12 @@ final class NinebotOutput {
                     return (decoded, decodeError)
                 }
                 if let error { throw error }
-                if let image { latest = image; fresh = true }
+                if let image {
+                    latest = image
+                    fresh = true
+                    pendingJPEGInputTime = lastReply == nil ? nil : inputTime
+                    scheduleFreshJPEG()
+                }
             } catch {
                 decoder?.invalidate()
                 decoder = nil
@@ -216,23 +241,53 @@ final class NinebotOutput {
                     counter &+= 1
                     let heartbeat = usesJPEG ? NinebotJPEGPacketizer.heartbeat(counter: counter)
                                            : NinebotH264Packetizer.heartbeat(counter: counter)
-                    do { try control.send(heartbeat) }
-                    catch let error as NinebotSocketError where error.isTransient {}
+                    do {
+                        try control.send(heartbeat)
+                        if usesJPEG {
+                            pendingJPEGHeartbeats = pendingJPEGHeartbeats.filter { now - $0.value < Self.jpegReplyTimeout }
+                            pendingJPEGHeartbeats[counter] = now
+                        }
+                    }
+                    catch let error as NinebotSocketError where error.isTransient || (usesJPEG && error.isRoutingError) {}
                 }
                 for _ in 0..<8 {
-                    guard let response = try control.receive() else { break }
+                    guard let response = try control.receive(toleratingRoutingErrors: usesJPEG) else { break }
                     if sevenInch, let reply = NinebotH264Packetizer.sevenInchHeartbeatReply(response), counter &- reply.counter < 8 {
                         lastReply = now
                         if kcp == nil {
                             kcp = try NinebotKCPVideo(socket: video, conversation: reply.conversation)
                             onLog(CWL("九号 7 寸已协商 KCP 会话号：{1}", [String(describing: reply.conversation)]))
                         }
-                    } else if !sevenInch, let reply = NinebotH264Packetizer.heartbeatReplyCounter(response), counter &- reply < 8 {
-                        if usesJPEG, lastReply.map({ now - $0 >= 4 }) ?? true {
-                            onLog(CWL("九号 4.3 寸收到 RTCP 回应 #{1}", [String(describing: reply)]))
+                    } else if !sevenInch, let reply = NinebotH264Packetizer.heartbeatReplyCounter(response) {
+                        guard counter &- reply < 8 else { continue }
+                        if usesJPEG {
+                            guard let sentAt = pendingJPEGHeartbeats.removeValue(forKey: reply),
+                                  sentAt > (lastReply ?? -.infinity),
+                                  now - sentAt < Self.jpegReplyTimeout else { continue }
+                            if lastReply == nil {
+                                onLog(CWL("九号 4.3 寸收到 RTCP 回应 #{1}", [String(describing: reply)]))
+                            }
+                            lastReply = sentAt
+                        } else {
+                            lastReply = now
                         }
-                        lastReply = now
                     }
+                }
+                if usesJPEG {
+                    guard let lastReply else {
+                        if now - origin >= Self.jpegReplyTimeout { report(CWL("未收到仪表回应，请检查 Wi-Fi 和仪表 IP。")) }
+                        return
+                    }
+                    guard now - lastReply < Self.jpegReplyTimeout else {
+                        let message = CWL("仪表已停止回应，4.3 寸投屏已结束。")
+                        onLog(message)
+                        report(message)
+                        close()
+                        return
+                    }
+                    if !jpegSendScheduled { try sendJPEGFrame(to: video, at: now) }
+                    report(sentPicture ? CWL("仪表已回应。手机已发送画面，仪表显示状态未知。") : CWL("仪表已回应，等待发送画面…"))
+                    return
                 }
                 if let lastReply, now - lastReply < 4 {
                     if sevenInch, !acknowledgedVideo {
@@ -243,10 +298,6 @@ final class NinebotOutput {
                     }
                 } else if now - origin > 4 {
                     report(CWL("未收到仪表回应，请检查 Wi-Fi 和仪表 IP。"))
-                }
-                if usesJPEG {
-                    try sendJPEGFrame(to: video, at: now)
-                    return
                 }
                 if sevenInch {
                     guard let kcp else { return }
@@ -289,15 +340,35 @@ final class NinebotOutput {
             } catch { fail(error) }
         }
 
+        // A map update can arrive just after a control tick. Schedule one encode
+        // at the first eligible video deadline and use the newest decoded image
+        // available then. The control timer still drives heartbeats and idle repeats.
+        private func scheduleFreshJPEG() {
+            guard usesJPEG, !jpegSendScheduled, latest != nil, let lastReply else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastReply < Self.jpegReplyTimeout else { return }
+            jpegSendScheduled = true
+            queue.asyncAfter(deadline: .now() + max(0, nextVideoFrame - now)) { [weak self] in
+                guard let self else { return }
+                self.jpegSendScheduled = false
+                guard self.active, self.fresh, let video = self.video else { return }
+                do { try self.sendJPEGFrame(to: video, at: ProcessInfo.processInfo.systemUptime) }
+                catch { self.fail(error) }
+            }
+        }
+
         private func sendJPEGFrame(to video: NinebotUDPSocket, at now: Double) throws {
             let format = NinebotOutput.fourThreeFormat
-            guard let latest, now >= nextVideoFrame, fresh || now - lastFrame >= 0.5 else { return }
+            guard let lastReply, now - lastReply < Self.jpegReplyTimeout,
+                  let latest, now >= nextVideoFrame, fresh || now - lastFrame >= 0.5 else { return }
             let interval = 1 / Double(format.fps)
-            nextVideoFrame = max(nextVideoFrame, now - interval / 2) + interval
+            nextVideoFrame = now + interval
             lastFrame = now
             let bounds = CGRect(x: 0, y: 0, width: format.width, height: format.height)
             let refresh = fresh
             fresh = false
+            let inputTime = pendingJPEGInputTime
+            pendingJPEGInputTime = nil
             guard let jpeg = canvas.jpeg(latest, in: bounds, refresh: refresh) else {
                 logCodecFailure(CWL(" JPEG 编码"), ConfigurationError(CWL("无法生成九号 4.3 寸画面")))
                 return
@@ -311,13 +382,27 @@ final class NinebotOutput {
                 }
                 sentPicture = true
                 jpegFramesSent += 1
+                if let inputTime {
+                    lastJPEGDeliveryMS = Int(((ProcessInfo.processInfo.systemUptime - inputTime) * 1_000).rounded())
+                }
             } catch let error as NinebotSocketError where error.isTransient {
                 jpegFramesDropped += 1
             }
             if now - lastJPEGReport >= 5 {
                 lastJPEGReport = now
+                saveJPEGReport(status)
                 onLog(CWL("九号 4.3 寸 JPEG：已发送 {1} 帧，发送丢弃 {2} 帧，当前 {3} 字节", [String(describing: jpegFramesSent), String(describing: jpegFramesDropped), String(describing: jpeg.count)]))
             }
+        }
+
+        private func saveJPEGReport(_ state: String) {
+            let time = DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium)
+            let counts = CWL("手机已发送 {1} 帧，丢弃 {2} 帧。", [String(jpegFramesSent), String(jpegFramesDropped)])
+            var lines = [time, state, counts]
+            if let lastJPEGDeliveryMS {
+                lines.append(CWL("最近新画面：手机收到至发出 {1} ms", [String(lastJPEGDeliveryMS)]))
+            }
+            UserDefaults.standard.set(lines.joined(separator: "\n"), forKey: NinebotOutput.reportKey)
         }
 
         private static var unixMilliseconds: UInt64 { UInt64(Date().timeIntervalSince1970 * 1_000) }
@@ -369,6 +454,7 @@ final class NinebotOutput {
         private func report(_ message: String) {
             guard active, message != status else { return }
             status = message
+            if usesJPEG { saveJPEGReport(message) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.active else { return }
                 self.onState(message)
@@ -383,11 +469,18 @@ final class NinebotOutput {
         }
 
         func close() {
-            lock.withLock { acceptingFrames = false }
+            guard lock.withLock({
+                let wasOpen = acceptingFrames
+                acceptingFrames = false
+                return wasOpen
+            }) else { return }
             timer?.cancel()
             timer = nil
             if usesJPEG {
-                try? control?.send(jpegPacketizer.bye(timestamp: jpegTimestamp, unixMilliseconds: Self.unixMilliseconds))
+                if !status.isEmpty { saveJPEGReport(status) }
+                if let lastReply, ProcessInfo.processInfo.systemUptime - lastReply < Self.jpegReplyTimeout {
+                    try? control?.send(jpegPacketizer.bye(timestamp: jpegTimestamp, unixMilliseconds: Self.unixMilliseconds))
+                }
             } else {
                 try? control?.send(NinebotH264Packetizer.bye)
             }

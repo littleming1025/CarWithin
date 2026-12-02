@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.md)
 
-[![Android APK](https://github.com/littleming1025/CarWithin/actions/workflows/android.yml/badge.svg)](https://github.com/littleming1025/CarWithin/actions/workflows/android.yml) [![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3ddc84)](#download) [![License](https://img.shields.io/badge/license-see%20LICENSE-blue)](LICENSE)
+[![Android APK](https://github.com/littleming1025/CarWithin/actions/workflows/android.yml/badge.svg)](https://github.com/littleming1025/CarWithin/actions/workflows/android.yml) [![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B%20(API%2026)-3ddc84)](#download) [![Upstream iOS 1.0.8](https://img.shields.io/badge/upstream-iOS%201.0.8-blue)](https://github.com/xmz28/CarWithin/releases/tag/v1.0.8) [![License](https://img.shields.io/badge/license-see%20LICENSE-blue)](LICENSE)
 
 A fork of [xmz28/CarWithin](https://github.com/xmz28/CarWithin). The Android port now carries two independent switches: how the phone talks CarLife (**Xiaomi CarWith 4.1**) and which dashboard it drives (**ZEEHO AE4i Pro+ 6.2"**). With both left at their defaults the app behaves exactly like upstream.
 
@@ -10,13 +10,17 @@ A fork of [xmz28/CarWithin](https://github.com/xmz28/CarWithin). The Android por
 
 | | Link | Notes |
 | --- | --- | --- |
-| **Latest build** | **[CarWithin-xiaomi.apk](https://github.com/littleming1025/CarWithin/releases/download/android-latest/CarWithin-xiaomi.apk)** | Rebuilt on every push, fixed file name, always current |
-| All versions | [Releases](https://github.com/littleming1025/CarWithin/releases) | One release per version, older builds stay downloadable |
-| Upstream | [xmz28/CarWithin/releases](https://github.com/xmz28/CarWithin/releases) | Official Android and iOS builds |
+| **Latest build** | **[CarWithin-xiaomi.apk](https://github.com/littleming1025/CarWithin/releases/download/android-latest/CarWithin-xiaomi.apk)** | Rebuilt on every push, fixed file name, always the newest |
+| All builds | [Releases](https://github.com/littleming1025/CarWithin/releases) | Archived by version, older versions stay downloadable |
+| Upstream project | [xmz28/CarWithin/releases](https://github.com/xmz28/CarWithin/releases) | Official Android and iOS releases |
 
-Install: open the APK on the phone and allow "install unknown apps". Android 8.0 (API 26) or newer. Every build is signed with the same key, so it installs over older versions without uninstalling first.
+Install: open the APK on the phone and follow the prompts to allow unknown sources. Minimum Android 8.0 (API 26). All builds use the same fixed signing certificate, so an older version can be overwritten without uninstalling.
 
-The iOS side (local CarPlay, browser sink, wireless CarLife, AirPlay) lives upstream — see the [upstream README](https://github.com/xmz28/CarWithin).
+Checksums: each release includes `sha256.txt`; the version name is also shown under Settings → About.
+
+Upstream iOS is at **1.0.8**: refreshed first-ride still-frame plus SQ size negotiation, lower-latency Ninebot 4.3-inch frames, a ZEEHO AE4i Pro+ disconnect fix, and AE5i Pro plus ten experimental dashboard profiles. See the [upstream 1.0.8 notes](https://github.com/xmz28/CarWithin/releases/tag/v1.0.8). This fork's Android branch keeps its own adaptation notes.
+
+For iOS (local CarPlay, browser receiver, wireless CarLife, AirPlay), see the [upstream repository](https://github.com/xmz28/CarWithin).
 
 ## The two switches
 
@@ -59,4 +63,5 @@ Thanks to xmz28 for open-sourcing CarWithin. The Ninebot dashboard work referenc
 
 ## License
 
-Same as upstream — see [LICENSE](LICENSE).
+Same as upstream — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
